@@ -2318,10 +2318,10 @@ detection:
     // ═════════════════════════════════════════════════════════════════════
     // AC PRE-FILTER CORRECTNESS TESTS
     //
-    // These tests prove the Aho-Corasick optimisation never produces false
-    // negatives. Each test loads a rule that mixes AC-eligible and
-    // non-AC-eligible conditions, then verifies the engine still fires on
-    // events that only satisfy the non-AC conditions.
+    // These tests prove prefilter candidate culling never produces false
+    // negatives. Each test loads a rule that mixes prefilter-eligible and
+    // non-eligible conditions, then verifies the engine still fires on
+    // events that only satisfy the non-prefiltered conditions.
     // ═════════════════════════════════════════════════════════════════════
 
     mod ac_prefilter_tests {
@@ -2334,8 +2334,8 @@ detection:
         }
 
         /// `sel_regex OR sel_contains` condition: event matches via the regex identifier
-        /// only — no AC-eligible pattern from sel_contains appears in the event.
-        /// The pre-filter must not skip the rule; both identifiers must be evaluated.
+        /// only — no pattern from sel_contains appears in the event.
+        /// Prefilters must not skip the rule; both identifiers must be evaluated.
         #[test]
         fn ac_prefilter_not_skipped_regex_or_contains() {
             let yaml = r#"
@@ -2375,10 +2375,10 @@ detection:
             assert!(engine.evaluate_event(&event3).is_empty());
         }
 
-        /// `|windash` is a transform modifier — the AC automaton holds the literal
-        /// pattern `"-enc"` but the event contains the slash variant `"/enc"`.
-        /// `is_ac_eligible` must exclude windash conditions from AC coverage so the
-        /// rule is not incorrectly skipped when the dash variant is absent.
+        /// `|windash` is a transform modifier — the rule literal is `"-enc"`
+        /// while the event contains the slash variant `"/enc"`. Transform modifiers
+        /// must remain excluded from mandatory literal/Bloom pruning so the rule is
+        /// not incorrectly skipped when the dash variant is absent.
         #[test]
         fn ac_prefilter_not_skipped_windash_or_contains() {
             let yaml = r#"

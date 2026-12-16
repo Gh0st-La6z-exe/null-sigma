@@ -111,8 +111,8 @@ proptest! {
     /// complete without panicking. The result (match or no-match) is secondary —
     /// stability is the invariant.
     ///
-    /// This would catch: index out-of-bounds in AC prefilter, unwrap() on
-    /// None in field lookup, integer overflow in flat_ac_indices slicing.
+    /// This would catch: index out-of-bounds in candidate/Bloom prefilters, unwrap() on
+    /// None in field lookup, or overflow in DecisionTape evaluation.
     #[test]
     fn p1_no_panic_on_arbitrary_event(event in arb_event()) {
         let mut engine = SigmaEngine::new();
@@ -514,7 +514,11 @@ mod json_properties {
         /// Ok outputs never exceed the field cap.
         #[test]
         fn pj3_guards_honored(value in arb_json_object()) {
-            let opts = FlattenOptions { max_depth: 3, max_fields: 16 };
+            let opts = FlattenOptions {
+                max_depth: 3,
+                max_fields: 16,
+                ..FlattenOptions::default()
+            };
             match flatten_value_with(&value, opts) {
                 Ok(map) => prop_assert!(map.len() <= 16),
                 Err(FlattenError::DepthExceeded { max_depth }) => {
@@ -523,6 +527,7 @@ mod json_properties {
                 Err(FlattenError::FieldsExceeded { max_fields }) => {
                     prop_assert_eq!(max_fields, 16);
                 }
+                Err(FlattenError::PathCollision { .. }) => {}
                 Err(e) => prop_assert!(false, "unexpected error variant: {e:?}"),
             }
         }

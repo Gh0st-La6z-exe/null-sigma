@@ -195,20 +195,86 @@ fn nested_arrays_flatten_by_index() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A literal "a.b" key and nested a→b both map to path `a.b`.
-/// First write wins; serde_json maps iterate in sorted key order, so
-/// `"a"` (nested) sorts before `"a.b"` (literal) — the nested value wins
-/// deterministically, and nothing is silently overwritten.
+/// Under the default `StrictReject` policy, both document orderings and
+/// array-indexed collisions reject with a typed `PathCollision` error.
+/// Under explicit `FirstWriteWins`, `serde_json`'s sorted iteration preserves
+/// the first key deterministically.
 #[test]
-fn dot_key_collision_first_write_wins_deterministic() {
-    let event = flatten_str(r#"{"a": {"b": "nested"}, "a.b": "literal"}"#).unwrap();
+fn dot_key_collision_strict_reject_and_permissive() {
+    // 1. Default strict policy rejects literal dotted key vs nested object.
+    let err1 = flatten_str(r#"{"a": {"b": "nested"}, "a.b": "literal"}"#).unwrap_err();
+    assert_eq!(
+        err1,
+        FlattenError::PathCollision {
+            path: "a.b".to_string()
+        }
+    );
+
+    let err2 = flatten_str(r#"{"a.b": "literal", "a": {"b": "nested"}}"#).unwrap_err();
+    assert_eq!(
+        err2,
+        FlattenError::PathCollision {
+            path: "a.b".to_string()
+        }
+    );
+
+    // 2. Strict policy rejects array-generated indexed key vs literal key.
+    let err_arr = flatten_str(r#"{"arr": ["x", "y"], "arr.0": "injected"}"#).unwrap_err();
+    assert_eq!(
+        err_arr,
+        FlattenError::PathCollision {
+            path: "arr.0".to_string()
+        }
+    );
+
+    // 3. Nested object inside array vs explicit dotted key also rejected.
+    let err_nested_arr =
+        flatten_str(r#"{"arr": [{"k": "v"}, {"k": "v2"}], "arr.0.k": "shadow"}"#).unwrap_err();
+    assert_eq!(
+        err_nested_arr,
+        FlattenError::PathCollision {
+            path: "arr.0.k".to_string()
+        }
+    );
+
+    // 4. Explicit permissive policy preserves deterministic FirstWriteWins.
+    let permissive = FlattenOptions::permissive();
+    let event =
+        flatten_str_with(r#"{"a": {"b": "nested"}, "a.b": "literal"}"#, permissive).unwrap();
     assert_eq!(event.len(), 1);
     assert_eq!(event["a.b"], "nested");
 
-    // Same input, reversed source order in the document — identical result.
-    let event2 = flatten_str(r#"{"a.b": "literal", "a": {"b": "nested"}}"#).unwrap();
+    let event2 =
+        flatten_str_with(r#"{"a.b": "literal", "a": {"b": "nested"}}"#, permissive).unwrap();
     assert_eq!(
         event2["a.b"], "nested",
         "result must not depend on document order"
+    );
+}
+
+#[test]
+fn duplicate_path_at_exact_field_cap_does_not_false_trigger_fields_exceeded() {
+    // Document has 3 unique fields ("a.b", "c", "d") plus a colliding nested {"a": {"b": ...}}.
+    // At max_fields = 3:
+    //   - FirstWriteWins must succeed with 3 fields (NO false FieldsExceeded).
+    //   - StrictReject must return PathCollision (NOT FieldsExceeded).
+    let json = r#"{"a": {"b": "v1"}, "a.b": "v2", "c": 1, "d": 2}"#;
+
+    let mut permissive = FlattenOptions::permissive();
+    permissive.max_fields = 3;
+    let map = flatten_str_with(json, permissive)
+        .expect("duplicate path at exact field cap must not trigger FieldsExceeded");
+    assert_eq!(map.len(), 3);
+    assert_eq!(map["a.b"], "v1");
+
+    let mut strict = FlattenOptions::strict();
+    strict.max_fields = 3;
+    let err = flatten_str_with(json, strict).unwrap_err();
+    assert_eq!(
+        err,
+        FlattenError::PathCollision {
+            path: "a.b".to_string()
+        }
     );
 }
 

@@ -271,3 +271,116 @@ fn test_zero_allocations_evaluate_event_into_corpus() {
         bytes
     );
 }
+
+#[test]
+fn test_cold_vs_warm_and_stack_boundary_48_fields() {
+    use null_sigma::engine::thread_local_scratch_retention;
+    use null_sigma::{MAX_SCRATCH_POOL_RETAIN, STACK_VALUES_CAPACITY};
+
+    let mut engine = SigmaEngine::new();
+    let mut big_values = String::new();
+    for i in 0..500 {
+        big_values.push_str(&format!("      - 'val_{i}'\n"));
+    }
+    let rule_yaml = format!(
+        r#"
+title: Large Value Set Match
+id: large-val-set
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  sel:
+    CommandLine|contains:
+{big_values}  condition: sel
+"#
+    );
+    engine.load_rule(&rule_yaml).unwrap();
+
+    // Run on a dedicated fresh thread so TLS is guaranteed cold.
+    std::thread::spawn(move || {
+        // 1. Exact 48 fields (at STACK_VALUES_CAPACITY)
+        let mut ev_48 = HashMap::new();
+        ev_48.insert("category".into(), "process_creation".into());
+        ev_48.insert("product".into(), "windows".into());
+        ev_48.insert("CommandLine".into(), "cmd /c run val_499".into());
+        for i in 3..STACK_VALUES_CAPACITY {
+            ev_48.insert(format!("extra_{i}"), format!("v_{i}"));
+        }
+        assert_eq!(ev_48.len(), STACK_VALUES_CAPACITY);
+
+        let mut ev_48_nomatch = ev_48.clone();
+        ev_48_nomatch.insert("CommandLine".into(), "benign_cmd".into());
+
+        // Cold first call allocates thread-local scratch pools
+        THREAD_ALLOC_COUNT.with(|c| c.set(0));
+        TRACK_THIS_THREAD.with(|t| t.set(true));
+        let hits = engine.evaluate_event_count(&ev_48);
+        TRACK_THIS_THREAD.with(|t| t.set(false));
+        assert_eq!(hits, 1);
+        let cold_allocs = THREAD_ALLOC_COUNT.with(|c| c.get());
+        assert!(cold_allocs > 0, "cold first call should populate TLS pools");
+
+        // Warmed calls at exact 48-field limit must incur 0 allocations
+        for _ in 0..500 {
+            let _ = engine.evaluate_event_count(&ev_48);
+            let _ = engine.evaluate_event_count(&ev_48_nomatch);
+        }
+        THREAD_ALLOC_COUNT.with(|c| c.set(0));
+        THREAD_ALLOC_BYTES.with(|b| b.set(0));
+        TRACK_THIS_THREAD.with(|t| t.set(true));
+        for _ in 0..1_000 {
+            assert_eq!(engine.evaluate_event_count(&ev_48), 1);
+            assert_eq!(engine.evaluate_event_count(&ev_48_nomatch), 0);
+        }
+        TRACK_THIS_THREAD.with(|t| t.set(false));
+        assert_eq!(
+            THREAD_ALLOC_COUNT.with(|c| c.get()),
+            0,
+            "warmed 48-field match/no-match path must perform 0 heap allocations"
+        );
+
+        // 2. 49 fields (one above STACK_VALUES_CAPACITY) spills heap_values Vec
+        let mut ev_49 = ev_48.clone();
+        ev_49.insert("field_49".into(), "overflow".into());
+        assert_eq!(ev_49.len(), STACK_VALUES_CAPACITY + 1);
+        // Warm 49th field in TLS first so only EventView::heap_values causes allocation
+        let _ = engine.evaluate_event_count(&ev_49);
+        THREAD_ALLOC_COUNT.with(|c| c.set(0));
+        TRACK_THIS_THREAD.with(|t| t.set(true));
+        let hits_49 = engine.evaluate_event_count(&ev_49);
+        TRACK_THIS_THREAD.with(|t| t.set(false));
+        assert_eq!(hits_49, 1);
+        assert!(
+            THREAD_ALLOC_COUNT.with(|c| c.get()) >= 1,
+            "49-field event exceeds inline 48-field stack and allocates heap_values"
+        );
+
+        // 3. Single oversized 512-field event must not pin unbounded TLS pools
+        let mut ev_512 = ev_48;
+        for i in 0..512 {
+            ev_512.insert(format!("wide_key_{i}"), format!("wide_val_{i}"));
+        }
+        assert_eq!(engine.evaluate_event_count(&ev_512), 1);
+
+        let (keys, vecs, vals, chars) = thread_local_scratch_retention();
+        assert!(
+            keys <= MAX_SCRATCH_POOL_RETAIN,
+            "key_pool retained {keys} > {MAX_SCRATCH_POOL_RETAIN}"
+        );
+        assert!(
+            vecs <= MAX_SCRATCH_POOL_RETAIN,
+            "vec_pool retained {vecs} > {MAX_SCRATCH_POOL_RETAIN}"
+        );
+        assert!(
+            vals <= MAX_SCRATCH_POOL_RETAIN,
+            "value_string_pool retained {vals} > {MAX_SCRATCH_POOL_RETAIN}"
+        );
+        assert!(
+            chars <= MAX_SCRATCH_POOL_RETAIN,
+            "char_vec_pool retained {chars} > {MAX_SCRATCH_POOL_RETAIN}"
+        );
+    })
+    .join()
+    .expect("worker thread panicked");
+}
