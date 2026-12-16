@@ -2,7 +2,7 @@
 
 **Date:**  
 **Machine:**  
-**Workload:** Tier A `single_benign_event` — 1,110 common SigmaHQ `process_creation` rules, seed-42 benign (`chrome.exe`)  
+**Workload:** Tier A `prof_benign` — 1,109 common SigmaHQ `process_creation` rules, seed-42 benign (`chrome.exe`)  
 **API:** `evaluate_event_count`  
 **Profile file:** `harness/prof/samply_YYYYMMDD_HHMMSS.json.gz`
 
@@ -10,10 +10,9 @@
 
 | Metric | Value |
 |---|---|
-| µs/event (1,000 loop) | |
-| Step 2 baseline (`RuleBitSet` candidate dispatch) | ~950 µs |
-| Phase 5 reference (Bloom + Canonical slots) | ~1,166 µs |
-| Post-AC Inverted Dispatch reference | ~3,070 µs |
+| µs/event (1,000 loop benign) | |
+| µs/event (10,000 mixed) | |
+| Current reference (`2026-12-15` hardened build, Windows i7) | `26.12 µs` benign / `34.59 µs` (`28,912 EPS`) mixed |
 
 ## Top frames (self time / total time)
 
@@ -27,13 +26,13 @@ Fill from Firefox Profiler after `prof_benign.sh`:
 | 4 | | | | |
 | 5 | | | | |
 
-## Optimization checklist
+## Active Engine Optimization Stack
 
-| Area | Status | Next action |
+| Area | Status | Mechanism |
 |---|---|---|
-| Field-presence bitmask rejection | Shipped | 1-cycle bitwise rejection |
-| Discriminator basename indexing | Shipped | Inverted image/parent_image dispatch |
-| Candidate bitset iteration | Shipped | `RuleBitSet` with TZCNT/BLSR |
-| Rolling bigram Bloom filter | Shipped | 1-cycle `contains` reject |
-| Decision tape / flat interpreter | In Progress | Step 3: eliminate AST recursion |
-| EventView buffer pooling | In Progress | Step 3: zero allocations per event |
+| Logsource & basename discriminators | Shipped | Partitioned buckets + `Image`/`ParentImage` index |
+| Field-presence bitmask rejection | Shipped | `RuleHotData::required_fields_mask` 1-op reject |
+| Candidate bitset iteration | Shipped | `RuleBitSet` with `TZCNT`/`BLSR` |
+| 256-bit rolling bigram Bloom filter | Shipped | `Bloom256` (with non-ASCII `ALL_ONES` fallback) |
+| Decision tape / flat interpreter | Shipped | Checked `u16` `DecisionTape` bytecode |
+| EventView buffer pooling | Shipped | 48-field stack envelope + bounded `EventScratch` TLS |

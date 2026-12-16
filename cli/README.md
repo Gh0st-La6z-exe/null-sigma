@@ -48,13 +48,20 @@ Install (local path; crates.io later):
 cargo install --path cli
 ```
 
-## Lean NDJSON schema (default)
+## Lean NDJSON schema (`v1` default)
 
 ```json
-{"rule_id":"...","rule_title":"...","rule_level":"high","tags":[],"score":0.7,"matched_identifiers":["selection"]}
+{"rule_id":"...","rule_title":"...","rule_level":"high","tags":[],"score":0.7}
 ```
 
-With `--include-event`, adds `"event":{...}` (full flattened map).
+Exact keys and types:
+- `rule_id` (`string`)
+- `rule_title` (`string`)
+- `rule_level` (`string`: `informational`, `low`, `medium`, `high`, `critical`)
+- `tags` (`string[]`)
+- `score` (`number`)
+
+With `--include-event`, adds `"event":{...}` (full flattened map). (`matched_identifiers` is intentionally omitted to preserve zero-allocation borrowed `RuleMatch` dispatch.)
 
 ## Flags
 

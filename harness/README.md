@@ -39,72 +39,72 @@ cd harness
 cargo run --release --bin cross_check
 ```
 
-Loads SigmaHQ `rules/windows/process_creation` (1,193 files) into all three
-engines, evaluates every common rule (1,110 rules) against 10,000 seeded events (11,100,000 evaluations), and reports
-pairwise disagreements.
+Loads SigmaHQ `rules/windows/process_creation` (`1,193` files) into all three
+engines, evaluates every common rule (`1,109` rules) against `10,000` seeded events
+(`11,090,000` evaluations), and reports pairwise disagreements.
 
 ```bash
 cd harness
 cargo run --release --bin cross_check -- ../corpus/sigmahq/rules/windows/process_creation 10000
 ```
 
-Latest result (11.1M evaluations, 4,132 hits):
+Verified result (`2026-12-15`, `11,090,000` evaluations, SigmaHQ `53b90df`):
 
-| Pair | Disagreements | Rate |
-|---|---|---|
-| **null-sigma vs sigma-rust** | **0** | **0.0000%** |
-| null-sigma vs tau-engine | 53 | 0.0005% |
-| tau-engine vs sigma-rust | 53 | 0.0005% |
+| Pair | Disagreements | Notes | Rate |
+|---|---|---|---|
+| **null-sigma vs sigma-rust** | **0** | Exact match (`4,132` vs `4,132` hits) | **0.0000%** |
+| null-sigma vs tau-engine | 53 | `tau-engine` `4,079` vs `4,132` hits | 0.0005% |
+| tau-engine vs sigma-rust | 53 | All on `Suspicious SYSTEM User Process Creation` | 0.0005% |
 
-The 53 cells are all on `Suspicious SYSTEM User Process Creation` — attributable
-to Chainsaw converter semantics, not an engine bug in null-sigma.
+The 53 misses are all on `Suspicious SYSTEM User Process Creation` (`proc_creation_win_susp_system_user_anomaly.yml`),
+where Chainsaw's `convert.rs` lowers a YAML sequence-of-maps OR list into `all of` AND conjunctions.
 
-Load compatibility (SigmaHQ `windows/process_creation` corpus):
+Load compatibility (`windows/process_creation`, `1,193` files; `test_rsigma` / `cross_check`, `2026-12-15`):
 
-| Engine | Loaded | Coverage | Load Time |
-|---|:---:|:---:|:---:|
-| **`null-sigma`** | **1,193 / 1,193** | **100.0%** | **153.08 ms** |
-| `tau-engine` (Chainsaw converter) | 1,110 / 1,193 | 93.0% (rejects 83 rules) | 660.32 ms |
-| `sigma-rust` | 1,192 / 1,193 | 99.9% (rejects 1 rule) | 398.15 ms |
+| Engine | Loaded | Coverage | Compile Time (`1,109` common) |
+|---|:---:|:---:|---:|
+| **`null-sigma`** (default limits) | **1,192 / 1,193*** | **99.9%** | **141.20 ms** |
+| `rsigma-eval` `v0.27.0` | **1,193 / 1,193** | **100.0%** | 276.14 ms (`1.96×` slower) |
+| `sigma-rust` `v0.2.0` | 1,192 / 1,193 | 99.9% (1 error) | — |
+| `tau-engine` (Chainsaw) | 1,110 / 1,193 | 93.0% (rejects 83) | 462.02 ms (`3.27×` slower) |
 
-## Tier A — Criterion (matcher-level)
+*\*Note: Under default `RuleLoadLimits` (`max_regex_dfa_size = 1 MiB`), `null-sigma` rejects 1 oversized regex rule (`proc_creation_win_svchost_uncommon_command_line_flags.yml`). Across all `2,427` Windows rules, `2,425 / 2,427` (`99.9%`) load in `311.65 ms` under default limits (`RuleLoadLimits::unlimited()` loads `100%`).*
+
+## Tier A — Matcher Benchmarks & Diagnostics (Release, `2026-12-15`)
+
+Matcher-level binaries time pre-built native event representations without CLI JSON I/O:
 
 ```bash
 cd harness
 cargo bench --bench head_to_head
+cargo run --release --bin prof_benign -- ../corpus/sigmahq/rules/windows/process_creation 10000
+cargo run --release --bin test_rsigma -- ../corpus/sigmahq/rules/windows/process_creation 50000
 ```
 
-Extended gold-standard benchmarks (250 samples, 5s warmup, 30s measurement window, 99% bootstrap CI, Windows x86_64, release):
+Verified Windows x86_64 (`rustc 1.98.1`, `--release`, `1,109` common `process_creation` rules):
 
-| Engine | Rules Evaluated | Mean Latency (`single_benign_event`) | 99% Confidence Interval | Relative Speedup | Rule Coverage |
-|---|:---:|:---:|:---:|:---:|:---:|
-| **`null-sigma` (common)** | **1,110** | **961.50 µs** | **[961.50 µs .. 997.23 µs]** | **12.5× faster** than `sigma-rust` | 100% of common |
-| **`null-sigma` (full corpus)** | **1,193** | **1,109.20 µs** | **[1,109.20 µs .. 1,158.70 µs]** | Full corpus coverage | **100% (1,193/1,193)** |
-| `tau-engine` (Chainsaw) | 1,110 | 492.09 µs | [492.09 µs .. 508.87 µs] | 24.4× faster than `sigma-rust` | 93.0% (1,110/1,193) |
-| `sigma-rust` | 1,110 | 12,016.00 µs | [12,016.00 µs .. 12,259.00 µs] | 1.0× (baseline) | 99.9% (1,192/1,193) |
-
-*Ingest Tight-Loop Profiling Progression (`prof_benign`, 1,110 common rules):*
-- Initial post-AC Inverted Dispatch baseline: **3,070 µs / event**
-- Post-Bloom filter & Dense Canonical Slots: **1,166.72 µs / event**
-- Post-`RuleBitSet` unified candidate dispatch: **950.58 µs / event**
-- Post-`Bloom256` vectorized rolling bigram filter: **309.24 µs / event**
-- Post-Conjunction Verification (`SingleCheck::All`): **19.22 µs / event** (52,029 EPS) on benign telemetry, **31.93 µs / event** (31,318 EPS) on single-core common rules
+- **`prof_benign`:**
+  - Benign `chrome.exe`: **`26.12 µs / event`** (`rsigma-eval` `21.93 µs`, `tau-engine` `472.64 µs`, `sigma-rust` `11,244.66 µs`)
+  - Attack (`-EncodedCommand`): **`45.20 µs / event`** (`rsigma-eval` `77.44 µs`, `tau-engine` `543.84 µs`, `sigma-rust` `13,286.13 µs`)
+  - 10k mixed stream (`3,990` hits): **`34.59 µs / event`** (**`28,912 EPS`**; `rsigma-eval` `32.29 µs` / `30,973 EPS`, `tau-engine` `458.86 µs` / `2,179 EPS` [`3,890` hits], `sigma-rust` `9,918.13 µs` / `101 EPS`)
+- **`test_rsigma` (50k mixed events, `20,660` hits):** **`34.44 µs / event`** (**`29,035 EPS`**) vs `rsigma-eval` `30.65 µs` (**`32,631 EPS`**) vs `tau-engine` `487.47 µs` (`2,051 EPS`) vs `sigma-rust` `10,045.61 µs` (`100 EPS`)
+- **`audit_payloads` (16–64 KiB & 256–1,024 KiB linear scan):** `174.45–230.87 MiB/s` (`4.12×–5.17×` faster than `rsigma-eval`); **`1.10 µs`** (**`912,234 EPS`**, `500.88×` faster than `rsigma-eval`) on bypassed 64 KiB payloads
 
 Interactive HTML report: `harness/target/criterion/report/index.html`
 
 ## Active Benchmark & Diagnostic Binaries (`src/bin/`)
 
-| Binary | Target / Scenario | Key Metric |
+| Binary | Target / Scenario | Key Verified Metric (`2026-12-15` unless noted) |
 |---|---|---|
-| `titan_gauntlet` | 50M-event multi-core gauntlet | 102,027 sustained EPS across 8 SMT threads |
-| `test_rsigma` | Head-to-head vs `rsigma-eval` | 31,318 EPS vs 30,000 EPS single-core |
-| `audit_payloads` | Megabyte-scale linear byte scan | 195–255 MiB/s active scan; 1.02 µs fast prune |
-| `stress_concurrency` | SMP thread scaling sweep | 138,665 EPS on 8 SMT threads |
-| `stress_soak` | 10M-event sequential soak | Bounded memory, 0 MB drift |
-| `stress_gauntlet` | Adversarial stress gauntlet | ReDoS immunity, attack storms, 2k cache-thrashing |
-| `cross_category` | Multi-category coverage | Registry, File, Network, PowerShell rules |
-| `cross_check` | 11.1M-evaluation differential gate | Exact 0.0000% disagreement vs `sigma-rust` |
-| `prof_benign` | Tight-loop matcher profiling | 19.22 µs benign, 35.35 µs mixed stream |
+| `test_rsigma` | Head-to-head vs `rsigma-eval` (50k events) | `29,035 EPS` (`34.44 µs`), `141.20 ms` compile (`1.96×` faster) |
+| `audit_payloads` | Linear byte scan (16–64 KiB, 256K–1M Mega) | `174–231 MiB/s` active scan (`5.17×` @ 64K); `1.10 µs` fast prune |
+| `stress_concurrency` | SMP scaling sweep (100k events, `1..8` threads) | `140,442 EPS` on 8 SMT threads (`4.82×` vs 1T `29,130 EPS`) |
+| `stress_gauntlet` | Adversarial gauntlet (ReDoS, storm, 2k cache, 100k soak) | `257.60 µs` 64K (`5.61×` vs rsigma), `52,339 EPS` 100k (`-0.0391 MB` delta) |
+| `cross_category` | Windows Registry, File, Network, PowerShell | `1.70×–2.61×` faster than `rsigma-eval` (Reg/File/PS); Net `1.45 µs` vs `0.25 µs` |
+| `cross_check` | 11.09M-eval differential parity gate | Exact `0` disagreements (`0.0000%`) vs `sigma-rust` (`4,132` hits) |
+| `prof_benign` | Tight-loop benign / attack / 10k mixed | `26.12 µs` benign, `45.20 µs` attack, `34.59 µs` (`28,912 EPS`) mixed |
+| `titan_gauntlet` | Historical `v0.1.5` 50M-event 8T soak (`2026-11-22`) | `102,027` sustained EPS, `490.07 s` (not re-run post-hardening) |
+| `stress_soak` | Historical `v0.1.5` 10M-event 1T soak (`2026-11-22`) | `27,732 EPS` (`360 s`), `+0.45 MB` RSS (not re-run post-hardening) |
 | `audit_front1` | Discriminator & unconstrained accounting | Hard Logsource Partition validation |
 | `audit_categories` | Category distribution & compilation | Ingestion across all SigmaHQ categories |
 | `inspect_net` | Diagnostic inspect runner | Windows Network & DNS rules |

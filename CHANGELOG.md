@@ -6,6 +6,35 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### Security & Correctness Hardening
+
+- **Unicode Bloom Prefilter Soundness (`src/bloom.rs`, `src/event_view.rs`, `src/matcher.rs`, `src/discriminator.rs`):**
+  - Eliminated false-negative candidate rejections on non-ASCII Unicode case pairs (e.g., German umlauts, sharp S, Kelvin sign `\u{212A}`, long S `\u{017F}`, Turkish `\u{0130}`, Cyrillic, Greek): `compute_event_bloom256` conservatively emits `Bloom256::ALL_ONES` for non-ASCII fields and `compute_needle_bloom256` / `extract_regex_mandatory_bloom` restrict bigram pruning to strictly ASCII substrings.
+  - Added differential parity tests (`tests/unicode_bloom_tests.rs`) confirming zero disagreements against `SigmaEngine::evaluate_event_without_bloom`.
+- **Checked Condition Decision Tape & Balanced AST Folding (`src/condition.rs`):**
+  - Replaced all unchecked `usize as u16` narrowing casts in `DecisionTape::compile`, `TapeBuilder`, and `eval_quantifier` with checked `u16::try_from` conversions returning typed `CompileError` variants (`DecisionTapeCapacityExceeded`, `IdentifierLimitExceeded`, `QuantifierLimitExceeded`, `ConditionTooLarge`, `ConditionTokensExceeded`).
+  - Replaced left-leaning recursive `parse_or` / `parse_and` AST chains with $O(\log N)$ balanced tree folding (`fold_balanced`), preventing call-stack overflow on wide flat conditions (`tests/condition_limits_tests.rs`).
+- **JSON Flattening Collision Disambiguation (`src/json.rs`):**
+  - Added `CollisionPolicy::StrictReject` (default) returning `FlattenError::PathCollision` on ambiguous literal-dot vs nested-object or array-indexed path collisions, alongside opt-in `FlattenOptions::permissive()` (`FirstWriteWins`).
+  - Checked existing key membership before evaluating `max_fields` so duplicate paths at exact capacity never raise false `FieldsExceeded` errors.
+- **Untrusted Rule Ingest Resource Limits (`src/parser.rs`, `src/engine.rs`):**
+  - Added configurable `ParseLimits` and `RuleLoadLimits` capping rule YAML size (1 MiB), identifier count (4,096), OR-groups (1,024), AND-conditions (1,024), values per condition (4,096), regex pattern bytes (2 KiB), compiled regex DFA size (`RegexBuilder::size_limit`, 1 MiB), and total engine rule count (65,536) with atomic error rollback (`tests/resource_limits_tests.rs`).
+- **Scratchpad High-Water Bounds & Pool Sizing (`src/event_view.rs`, `tests/allocation_tests.rs`):**
+  - Bounded `EventScratch` TLS retention (`MAX_SCRATCH_POOL_RETAIN = 64`, `MAX_SCRATCH_ENTRY_CAP = 8_192`), implemented `Drop` on `EventView`, and standardized pool buffer pre-sizing (`32B` keys / `128B` values) to prevent SipHash-order reallocation jitter on warmed workloads $\le 48$ fields.
+- **Full Core Sweep Detection & Soundness Fixes (`src/engine.rs`, `src/discriminator.rs`, `src/matcher.rs`, `src/field_mask.rs`, `src/condition.rs`, `src/event_view.rs`):**
+  - Fixed UTF-8 byte-casting mojibake (`fold_str_into` / `fold_basename_into`) across all 10 discriminator lookups and `debug_rule_feasibility` so non-ASCII paths/names fold consistently with matchers.
+  - Replaced single-index truncation (`first_index_for_folded_field`) on multi-value/duplicate-case/aliased event fields across discriminator routing, `eval_single_check` (`FieldBloom`, `FieldBloomAny`, `FieldNonAscii`, `*Basename*`), and `handle_fieldref_on_view`.
+  - Fixed `extract_image_basename` (`|endswith` without leading path separator, transform rejection), `extract_query_name` (exact-match-only + literal unescaping), `field_mask::bit_field` coverage for canonical slots `46..=63`, case-insensitive/trimmed `exists` parsing, `MatchMode::Numeric` fallthrough & trimmed/finite `i64`/`f64` handling, `values_match_cache` index alignment, and rejection of `0 of ...` quantifiers.
+- **Pinned Spec Edge-Case Corpus, CLI Schema Alignment & Reconciled Measurements:**
+  - Added `tests/spec_edge_cases.rs` and `cli/tests/output_schema.rs`; updated `cli/README.md` to match the emitted `v1` NDJSON schema.
+  - Added compile-time 64-byte layout/alignment assertions for `RuleHotData` and scoped `#![forbid(unsafe_code)]` precisely to published core crate code (`src/`).
+  - Re-measured `--release` Criterion (`sigma_bench`, `json_bench`) and harness benchmarks (`corpus_report`, `prof_benign`, `test_rsigma`, `audit_payloads`, `cross_category`, `stress_concurrency`, `stress_gauntlet`, `cross_check` 11.09M, `allocation_tests --release`) on the hardened build and synced all docs to one consistent ledger.
+  - Full verification across all crates: **331 tests** passing (`310` root unit/integration + `3` doctests + `5` CLI + `13` harness) with zero clippy warnings (`-D warnings`).
+
+---
+
 ## [0.1.5] — 2026-11-22
 
 ### Added
@@ -38,8 +67,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **111,000,000 Evaluation Differential Cross-Check:** **0.0000% disagreement** (41,409 vs 41,409 hits) against reference implementation `sigma-rust` over 100,000 events × 1,110 rules. Chainsaw (`tau-engine`) suffered **489 missed attack detections** and failed to load 83 rules.
 - **Linear $O(N)$ Scanning Throughput (Up to 16,438× Faster):** Scans 64 KiB active payloads at 244.5 MiB/s (**255.60 µs / event**) vs `rsigma-eval`'s 1,317.20 µs (**5.15× faster**), `tau-engine`'s 16,223.07 µs (**63.5× faster**), and `sigma-rust`'s 4.20 seconds (**16,438× faster**), while rejecting non-matching events in **1.02 µs** via discriminator and logsource pre-filtering.
 - **Cache-Thrashing Performance Floor:** Sustained **60,025 EPS** (16.66 µs mean latency, 15.70 µs p50) across 10,000 events cycling through 2,000 distinct binaries.
-- **Zero Memory Leak Invariant:** **0.0000 MB memory delta** across 100,000 sequential evaluations with **0 heap allocations** on the event evaluation hot path.
-- **Full Workspace Test Suite:** All 308 tests across 9 workspace targets pass with zero failures and zero warnings under `#![forbid(unsafe_code)]`.
+- **Zero Memory Leak Invariant:** **0.0000 MB memory delta** across 100,000 sequential evaluations with **0 heap allocations** on warmed hot-path evaluations ($\le 48$ inline fields).
+- **Full Workspace Test Suite:** All 308 tests at v0.1.5 release passed across 9 workspace targets with zero failures and zero warnings under `#![forbid(unsafe_code)]` on the core crate (`src/`).
 
 ---
 

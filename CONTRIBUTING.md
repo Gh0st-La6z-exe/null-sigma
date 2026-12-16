@@ -49,7 +49,7 @@ All four CI checks must pass:
 ```bash
 cargo fmt -- --check                                  # formatting
 cargo clippy --all-targets --features json -- -D warnings # lint (zero warnings)
-cargo test --all-targets --features json              # tests (308 tests pass)
+cargo test --all-targets --features json              # tests (310 crate + 3 doc + 5 CLI + 13 harness = 331 total)
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps        # docs
 ```
 

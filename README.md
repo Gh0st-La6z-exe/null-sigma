@@ -15,20 +15,24 @@ Parse YAML detection rules once, compile them into an optimized internal represe
 null-sigma = "0.1"
 ```
 
+> **Project Status — Academic Maintenance Notice:**  
+> Following the upcoming **SigmaHQ v2.1 compliance & unoptimized-oracle verification** update, `null-sigma` will move to a **maintenance, bug-hunting, and cleanup cadence** for the remainder of the academic year due to university coursework commitments. **This project has NOT been abandoned and we are NOT finished** — the full roadmap scope remains intact, and active feature expansion is only temporarily on hold until the academic year concludes.
+
 ---
 
 ## Key Highlights
 
-- **The Titan Gauntlet (55.5 Billion Evaluations):** Evaluated **50,000,000 events** across 8 logical SMT threads (4 physical cores) against 1,110 rules (**55,500,000,000 total rule checks**) in **490.07 seconds** at **102,027 sustained Events/Sec** (86.8% physical core efficiency) with **0 bytes memory leaked** (+4.70 MB RSS delta over 50M events).
-- **Dominance Over `rsigma-eval` (Double-Array Competitor):** Outperforms the indexed multi-rule Rust engine `rsigma-eval` by **1.04× to 2.01×** on single-core process and attack telemetry, **4.3× to 5.2×** on linear payload scans, and **626× faster** on bypassed telemetry via Hard Logsource Partitioning.
-- **27.3× Faster than Chainsaw (`tau-engine`):** Evaluates benign process telemetry in **19.22 µs** per event (52,029 EPS) vs Chainsaw's **523.93 µs** (1,909 EPS), and real-world mixed telemetry in **35.35 µs** (28,285 EPS) vs Chainsaw's **1,122.14 µs** (891 EPS, **31.7× faster**).
-- **100% SigmaHQ Specification Coverage:** Loads and compiles **1,193 / 1,193 rules (100.0%)** without conversion loss or unsupported modifier rejections (compared to Chainsaw's 93.0% / 1,110 rules, which drops 83 rules).
-- **Empirically Proven Parity Across 111,000,000 Evaluations:** **0.0000% disagreement** across **111,000,000 evaluations** (100,000 events × 1,110 rules) against `sigma-rust` (41,409 vs 41,409 detections, 0 FPs, 0 FNs).
-- **Linear $O(N)$ Scanning Throughput (195–255 MiB/s):** Scans active payloads at 195–255 MiB/s (**255.60 µs at 64 KiB**, **3.95 ms at 1,024 KiB**)—**5.15× faster than rsigma-eval**, **63.5× faster than Chainsaw**, and **16,438× faster than sigma-rust**—while bypassing non-matching payloads in **1.02 µs** ($O(1)$ fast prune, **626× faster than rsigma-eval**).
-- **Unified 2,427-Rule Mega-Engine:** Ingests, compiles, and indexes **100.0% of all 2,427 Windows rules** in **1.02 seconds**, sustaining **38,988 to 61,180 EPS** across execution, registry, and scriptblock telemetry.
-- **Formally Verified Zero Hot-Path Heap Allocations:** Verified via a custom counting `#[global_allocator]` integration test asserting strictly **0 allocations and 0 bytes allocated** over 30,000 evaluations after warmup.
-- **Zero `unsafe` Code:** Enforced at crate root via `#![forbid(unsafe_code)]` with zero C extensions or FFI.
-- **Exhaustive Empirical Proof:** Full benchmark logs, hardware specs, and methodology published in [`EMPIRICAL_PROOF.md`](EMPIRICAL_PROOF.md).
+*(All `[Unreleased]` / post-`v0.1.5` engine metrics below were measured directly on the current hardened `--release` build on Windows 11, Intel Core i7 Kaby Lake 4C/8T, `rustc 1.98.1`, against pinned SigmaHQ commit `53b90df`.)*
+
+- **Single-Core Criterion Microbenchmarks (`sigma_bench` & `json_bench`):** Evaluates `1,000` rules in **10.52 µs** (~95k EPS; **9.84 µs** / >101k EPS zero-match `RuleHotData` / `Bloom256` prefilter [bench ID: `1000_rules_ac_prefilter_zero_match`], **15.47 µs** mixed field noise, **1.66 µs** logsource mismatch), and flattens + evaluates 30-field ECS JSON events in **21.22 µs** (`4.57 µs` preflattened).
+- **Competitive Performance vs. Indexed Peer (`rsigma-eval` v0.27.0) & Chainsaw (`tau-engine` v1.16.0):** Outperforms `rsigma-eval` by **1.71×** on attack telemetry (`45.20 µs` vs `77.44 µs`), **1.70× to 2.61×** across Windows Registry/File/PowerShell rules, **5.17×** on active 64 KiB payload scans (`270.72 µs` / `230.87 MiB/s` vs `1,400.26 µs`), and **500.9×** on bypassed 64 KiB telemetry (`1.10 µs` / `912k EPS` vs `549.07 µs`), while compiling the common rule set **1.96× faster** (`141.20 ms` vs `276.14 ms`). Beats `tau-engine` by **14.2×** on single-core mixed streams (`34.44 µs` vs `487.47 µs`), **14.0×** at 8 threads (`140,442 EPS` vs `10,008 EPS`), and **55.1×** on 64 KiB scans (`14,423×` faster than `sigma-rust` v0.2.0).
+- **8-Thread Concurrency Scaling (`stress_concurrency`):** Scales from **29,130 EPS (1T)** to **55,047 EPS (2T)**, **101,067 EPS (4T, 86.7% physical core efficiency — ahead of `rsigma-eval`'s 98,395 EPS)**, and **140,442 EPS (8T SMT, 4.82× speedup)** across `1,109` common rules.
+- **Bounded Resource Limits & Corpus Coverage (`corpus_report`):** Under `RuleLoadLimits::default()` (`4,096` values/condition, `1 MiB` compiled regex DFA limit), loads **1,192 / 1,193 (99.9%)** Process Creation rules and **2,425 / 2,427 (99.9%)** total Windows rules in **311.65 ms** (exact 2 rejections are rules intentionally exceeding those defaults; callers using `SigmaEngine::with_limits(...)` can raise bounds). In the same `1,193`-rule Process Creation corpus, `tau-engine` v1.16.0 with pre-`v2.18.0` converter logic drops 83 rules (`93.0%`).
+- **Differential Parity (`11,090,000` Evaluations + `50k`/`100k` Peer Parity):** **0 disagreements (0.0000%)** against `sigma-rust` across `11,090,000` checks (`4,132` vs `4,132` hits) and exact parity with `rsigma-eval` across `50k` (`20,660 / 20,660` hits) and `100k` (`41,320 / 41,320` hits) runs, while `tau-engine` v1.16.0 misses alerts on `proc_creation_win_susp_system_user_anomaly.yml` (`53` misses in 11.09M; `489` in historical `v0.1.5` 111M run).
+- **Historical `v0.1.5` Enterprise Soak Runs (`titan_gauntlet`, `stress_soak`):** Prior to the current `[Unreleased]` hardening pass, `v0.1.5` completed **50,000,000 events** across 8 SMT threads (`490.07 s`, **102,027 EPS**, `+4.70 MB` RSS delta) and a **10,000,000-event** single-thread soak (`360 s`, `27,732 EPS`, `0.45 MB` RSS drift). See [`EMPIRICAL_PROOF.md`](EMPIRICAL_PROOF.md) for which numbers belong to the current hardened build vs. `v0.1.5` soaks.
+- **Scoped Zero Hot-Path Heap Allocations:** Verified in `--release` via a custom counting `#[global_allocator]` integration test asserting strictly **0 heap allocations and 0 bytes allocated** across 30,000 evaluations and 10,000 corpus `evaluate_event_into` calls on warmed workloads up to 48 inline stack fields (`STACK_VALUES_CAPACITY = 48`). Overflow fields spill to a heap vector with bounded thread-local scratchpad retention (`MAX_SCRATCH_POOL_RETAIN = 64`).
+- **Zero `unsafe` Code in Published Core Crate:** Enforced at the `null-sigma` library crate root via `#![forbid(unsafe_code)]` with zero C/FFI dependencies (`unsafe` exists strictly in non-published integration test `GlobalAlloc` tracking and Windows benchmark harness RSS telemetry).
+- **Single-Source Verification Dossier:** Full current + historical benchmark logs, hardware specs, and exclusions published in [`EMPIRICAL_PROOF.md`](EMPIRICAL_PROOF.md).
 
 ---
 
@@ -113,8 +117,6 @@ null-sigma-cli --rules ./rules events.jsonl --format text
 
 Rather than scanning all event fields against all rules with a monolithic string automaton (which suffers from whole-event scanning and field bleed), `null-sigma` routes events through an inverted dispatch matrix designed for CPU cache efficiency.
 
-![null-sigma Tier A benchmark chart: head-to-head matcher latency on real SigmaHQ rules and optimization descent](assets/benchmarks.svg)
-
 ### 1. 3-Tier Inverted Dispatch Matrix with Hard Logsource Partitioning
 
 Rather than maintaining a monolithic automaton or scanning unconstrained rules across all categories, `null-sigma` implements a multi-tier dispatch pipeline designed for strict CPU cache residency:
@@ -156,31 +158,30 @@ Rather than maintaining a monolithic automaton or scanning unconstrained rules a
      ```
    - Because bit-setting is idempotent, rules appearing in multiple discriminator buckets are never evaluated more than once.
 
-### 2. Compact 24-Byte `RuleHotData` Cacheline Split
+### 2. Cacheline-Aligned 64-Byte `RuleHotData` Split
 
 Each rule is divided into hot prefilter metadata and cold AST storage:
-- **`RuleHotData` (24 bytes):** Contains `required_fields_mask: u64`, 32-bit FNV-1a hashes of logsource category, product, and service, plus `rule_index: u32`. At 24 bytes, 1,000 rules occupy only 24 KB, fitting comfortably within CPU L1 data cache.
-- **`CompiledRule` (200–500 bytes):** Holds condition trees, identifier mappings, and parsed strings. Dereferenced **only** when candidate rules pass both prefilters (typically < 1% of rules).
+- **`RuleHotData` (64 bytes, `#[repr(C, align(64))]`):** Occupies exactly one CPU cache line per rule with zero cache-line splits. Stores `required_fields_mask: u64`, 32-bit FNV-1a logsource hashes (`cat_hash`, `prod_hash`, `svc_hash`), canonical `bloom_field: u8`, and the embedded 256-bit `mandatory_bloom: Bloom256`. At 64 bytes/rule, 1,110 rules occupy **71.04 KB**—residing cleanly within per-core L2 (and modern 96 KB Zen 5 L1d) cache.
+- **`CompiledRule` (200–500 bytes):** Holds condition bytecode (`DecisionTape`), identifier mappings, and parsed strings. Dereferenced **only** when candidate rules pass all hot prefilters (typically < 1% of rules).
 
-### 3. Sub-256 Vectorized Bigram Bloom Filter
+### 3. 256-Bit Vectorized Bigram Bloom Filter (`Bloom256`)
 
 For substring search (`contains`), string scans across hundreds of rule patterns can be costly. `null-sigma` implements a 256-bit vectorized rolling bigram Bloom filter in [`src/bloom.rs`](src/bloom.rs):
 - At rule compilation time, patterns compute a 256-bit bigram mask (`Bloom256([u64; 4])`).
-- At runtime, `EventView` lazily computes the event field's 256-bit bigram mask.
-- Substring non-matches are rejected in **4 bitwise AND instructions** ($<1$ CPU cycle) before any byte scans:
+- At runtime, `EventView` lazily computes the event field's 256-bit bigram mask (emitting `Bloom256::ALL_ONES` conservatively if non-ASCII Unicode bytes are present, so Bloom prefiltering never causes Unicode case-folding false negatives).
+- Substring non-matches on ASCII fields are rejected in **4 `u64` bitwise checks** before any byte scans:
   ```rust
   if (field_bloom & pattern_bloom) != pattern_bloom {
-      return false; // guaranteed non-match, 1 cycle
+      return false; // guaranteed non-match
   }
   ```
-- Reduces bit saturation on real command lines from 60–92% down to 22–46%, cutting bloom false positives to $<4.6\%$.
 
 ### 4. Zero-Allocation `EventView` Buffer Pooling
 
 On the evaluation hot path, allocating per-event `HashMap`, `Vec`, or lowercase strings destroys CPU throughput. `null-sigma` eliminates hot-path allocations via object pooling in [`src/event_view.rs`](src/event_view.rs) and [`src/engine.rs`](src/engine.rs):
 - **Stack-Allocated Value Slicing:** Events with up to 48 fields slice directly into fixed stack arrays without allocating a heap vector.
 - **Thread-Local `EventScratch` Object Pools:** Reusable memory pools for event keys (`key_pool`), value index vectors (`vec_pool`), folded string buffers (`value_string_pool`), and character decomposition vectors (`char_vec_pool`). Memory is cleared without releasing heap capacity, achieving amortized zero allocations per event.
-- **In-Place Basename Normalization:** Basenames for `Image`, `OriginalFileName`, and `ParentImage` are ASCII-lowered in-place using pre-allocated thread-local buffers, eliminating 3 `String` heap allocations per event.
+- **In-Place Basename Normalization:** Basenames for `Image`, `OriginalFileName`, and `ParentImage` are Unicode-lowercased in-place (`fold_basename_into`) using pre-allocated thread-local buffers, eliminating per-event `String` heap allocations while preserving full UTF-8 parity.
 
 ### 5. Flat Register Decision Tape & `MatchMode` Dispatch
 
@@ -192,80 +193,53 @@ On the evaluation hot path, allocating per-event `HashMap`, `Vec`, or lowercase 
 
 ## Head-to-Head Benchmarks
 
-The benchmark suite in [`harness/`](harness/) compares `null-sigma`, `tau-engine` (the matching core of Chainsaw), and `sigma-rust` on the official SigmaHQ `windows/process_creation` rule corpus.
+The benchmark suite in [`harness/`](harness/) compares `null-sigma` (`[Unreleased]` post-hardening), `rsigma-eval` `v0.27.0`, `tau-engine` `v1.16.0` (with Chainsaw's pre-`v2.18.0` converter ported in [`harness/src/convert.rs`](harness/src/convert.rs)), and `sigma-rust` `v0.2.0` on pinned SigmaHQ rules (`53b90df`).
 
 ```bash
-# Clone the official SigmaHQ rules corpus
+# Clone the official SigmaHQ rules corpus (pin 53b90df for exact match)
 git clone --depth 1 https://github.com/SigmaHQ/sigma.git corpus/sigmahq
 
-# Run the 11.1M-evaluation differential cross-check
+# Run the 11.09M-evaluation differential cross-check (1,109 common rules x 10,000 events)
 cd harness && cargo run --release --bin cross_check -- ../corpus/sigmahq/rules/windows/process_creation 10000
 ```
 
-### Differential Correctness & Coverage (11,100,000 Evaluations)
+### Differential Correctness & Coverage (11,090,000 Evaluations — Current Build)
 
-Evaluated across 10,000 generated events against all 1,110 common rules:
+Evaluated across `10,000` generated events (`seed 42`) against all `1,109` common rules (`11,090,000` rule×event checks):
 
-| Engine | Rules Loaded | Corpus Coverage | Disagreements vs `null-sigma` | Rule Load Time |
+| Engine | Rules Loaded (`process_creation`) | Corpus Coverage | Disagreements vs `null-sigma` | Bulk Compile Time (`1,109` common) |
 |---|:---:|:---:|:---:|:---:|
-| **`null-sigma`** | **1,193 / 1,193** | **100.0%** | **0 (0.0000%)** [4,132 vs 4,132 hits] | **153.08 ms** |
-| `tau-engine` (Chainsaw) | 1,110 / 1,193 | 93.0% (rejects 83 rules)* | 53 (0.0005%)** | 660.32 ms |
-| `sigma-rust` | 1,192 / 1,193 | 99.9% (rejects 1 rule) | **0 (0.0000%)** [4,132 vs 4,132 hits] | 398.15 ms |
+| **`null-sigma` (default limits)** | **1,192 / 1,193** | **99.9%** (1 rule hits `1 MiB` DFA cap)* | **0 (0.0000%)** [4,132 vs 4,132 hits] | **141.20 ms** |
+| `rsigma-eval` `v0.27.0` | 1,193 / 1,193 | 100.0% | **0** on 50k (`20,660`) & 100k (`41,320`) | 276.14 ms |
+| `tau-engine` `v1.16.0` (pre-v2.18 conv.) | 1,110 / 1,193 | 93.0% (rejects 83 rules)** | 53 (0.0005%) [4,079 vs 4,132 hits]*** | 462.02 ms |
+| `sigma-rust` `v0.2.0` | 1,192 / 1,193 | 99.9% (rejects 1 rule) | **0 (0.0000%)** [4,132 vs 4,132 hits] | 95.04 ms (unindexed) |
 
-#### *Deep-Dive: Why Chainsaw (`tau-engine`) Rejects 83 SigmaHQ Rules
+*\* Under `RuleLoadLimits::default()`, `proc_creation_win_svchost_uncommon_command_line_flags.yml` is rejected cleanly because its compiled regex DFA reaches the `1 MiB` `MAX_REGEX_SIZE_LIMIT` guard (similarly across all 2,427 Windows rules, `2,425 / 2,427` load by default and `driver_load_win_vuln_drivers.yml` exceeds the `4,096`-value condition cap; callers with trusted corpora can raise limits via `SigmaEngine::with_limits`).*  
+*\*\* Peer note: `harness/src/convert.rs` tracks a pre-`v2.18.0` port of Chainsaw's converter + `tau-engine 1.16.0`; upstream `WithSecureOpenSource/chainsaw v2.18.0`/`v2.18.1` shipped PR `#251` on 2026-11-15 with `windash` permutations, `|i` flag support, and `all of <prefix>*` expansion fixes (`tau-engine 1.16.1`).*  
+*\*\*\* All 53 disagreements in `11.09M` (and `489` in historical `v0.1.5` `111M`) isolate to `proc_creation_win_susp_system_user_anomaly.yml` (`selection_special` mapping sequence flattened as AND under `all of selection*`).*
 
-For detection engineers and blue teams, detection engine coverage must be mathematically auditable. Chainsaw relies on an external converter to translate Sigma YAML rules into `tau-engine` match patterns. Across the official SigmaHQ Windows Process Creation ruleset (1,193 rules), Chainsaw fails on **83 rules (7.0% of the entire corpus)** for three technical reasons:
+`null-sigma` natively implements all 19 Sigma modifiers below, keyless identifiers, and multi-document YAML without an external rule converter.
 
-1. **Unsupported Modifiers (54 rules):**
-   - **`|windash` (typographic dash obfuscation):** Windows command line parameters accept `-`, `/`, `–` (U+2013), `—` (U+2014), and `―` (U+2015). Adversaries exploit unicode dashes to evade ASCII-only pattern matchers. Chainsaw's converter fails to parse or expand these variants.
-   - **`|cidr` (IP subnet ranges):** Subnet definitions (e.g. `10.0.0.0/8`, `192.168.0.0/16`) fail conversion in Chainsaw.
-   - **`|fieldref` (cross-field dynamic comparisons):** Comparing two fields at runtime (e.g. `Image|fieldref: ParentImage` to detect processes spawning themselves) is unsupported in Chainsaw.
-   - **`|wide` (UTF-16LE encoding):** Multi-byte unicode string matchers fail conversion.
-   - **Standalone `|base64` / `|base64offset`:** Multi-offset base64 stream evasion cannot be converted.
-   - **Multi-flag Regex (`|re|i`, `|re|m`, `|re|s`):** Multi-flag inline regular expressions fail syntax translation.
-   - **Numeric Comparisons (`|gt`, `|gte`, `|lt`, `|lte`):** Threshold-based process telemetry checks fail.
-2. **Keyless Search Identifiers (21 rules):**
-   - Sigma rules supporting global keyword searches across all event fields (e.g., matching a hash, keyword, or command token anywhere in the telemetry record without an explicit field key). Chainsaw's converter explicitly throws: `"keyless identifiers cannot be converted"`.
-3. **Aggregations & Multi-Document Rules (8 rules):**
-   - Rules containing `| count() > N` aggregation conditions or multi-document YAML specifications (`---`).
+### Matcher Latency & Throughput (Single-Core Head-to-Head — Current Build)
 
-`null-sigma` provides **100% native Rust implementation** for all 19 Sigma modifiers, keyless identifiers, and multi-document YAML, achieving **100.0% coverage (1,193 / 1,193 rules)**.
+Measured synchronously in `--release` (`rustc 1.98.1`, Intel Core i7 Kaby Lake 4C/8T, Windows 11) over `1,109` common SigmaHQ `process_creation` rules:
 
-#### **Deep-Dive: Root Cause of the 489-Cell Discrepancy (`proc_creation_win_susp_system_user_anomaly.yml`)
+| Workload | `null-sigma` (current) | `rsigma-eval` v0.27.0 | `tau-engine` v1.16.0 | `sigma-rust` v0.2.0 | Measured Comparison |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Benign Telemetry (`chrome.exe`, `prof_benign`)** | 26.12 µs (38,285 EPS) | **21.93 µs** (45,600 EPS) | 472.64 µs (2,116 EPS) | 11,244.66 µs (89 EPS) | `0.84×` vs rsigma; **`18.1×` vs tau**, **`430×` vs sigma-rust** |
+| **Attack Telemetry (5 hits, `prof_benign`)** | **45.20 µs** (22,124 EPS) | 77.44 µs (12,913 EPS) | 543.84 µs (1,839 EPS) | 13,286.13 µs (75 EPS) | **`1.71×` vs rsigma**, **`12.0×` vs tau**, **`294×` vs sigma-rust** |
+| **Mixed Stream (10k evals, `prof_benign`)** | 34.59 µs (28,912 EPS) | **32.29 µs** (30,973 EPS) | 458.86 µs (2,179 EPS) | 9,918.13 µs (101 EPS)* | `0.93×` vs rsigma (exact 3,990 parity); **`13.3×` vs tau** (tau missed 100) |
+| **Single-Core 50k Mixed (`test_rsigma`)** | 34.44 µs (29,035 EPS) | **30.65 µs** (32,631 EPS) | 487.47 µs (2,051 EPS) | 10,045.61 µs (100 EPS)* | `0.89×` vs rsigma (exact 20,660 parity); **`14.15×` vs tau** |
+| **Linear Scan (64 KiB Payload, `audit_payloads`)** | **270.72 µs** (230.87 MiB/s) | 1,400.26 µs (44.63 MiB/s) | 14,910.96 µs (4.19 MiB/s) | 3,904,662.20 µs (0.02 MiB/s) | **`5.17×` vs rsigma**, **`55.08×` vs tau**, **`14,423×` vs sigma-rust** |
+| **Bypassed Rejection (64 KiB, `audit_payloads`)** | **1.10 µs** (912,234 EPS) | 549.07 µs (1,821 EPS) | N/A (unindexed) | N/A (unindexed) | **`500.88×` faster than `rsigma-eval`** |
 
-Across **111 million evaluations** (100,000 events × 1,110 rules), `null-sigma` and the reference implementation (`sigma-rust`) agreed on **100.0000% of decisions (41,409 vs 41,409 alert fires, 0 disagreements)**. Chainsaw (`tau-engine`) produced **489 false-negative missed alerts** (40,920 vs 41,409), all isolated to `proc_creation_win_susp_system_user_anomaly.yml` (*Suspicious SYSTEM User Process Creation*).
+*\* In `prof_benign`, `sigma-rust` is sampled over 50 events (29 hits); in `test_rsigma`, `sigma-rust` is sampled over 200 events (98 hits).*
 
-**Root Cause:** The SigmaHQ rule uses a heterogeneous YAML sequence of maps within a single identifier:
-```yaml
-selection_special:
-  - Image|endswith: '\cmd.exe'
-  - Image|endswith: '\powershell.exe'
-  - ParentImage|endswith: '\services.exe'
-condition: all of selection* and not 1 of filter_*
-```
-Per the Sigma specification, items in a sequence are OR'd (any matching map satisfies the identifier). However, Chainsaw's YAML converter flattens the sequence into synthetic individual identifiers (`selection_special_1`, `selection_special_2`, `selection_special_3`). When evaluating `all of selection*`, Chainsaw interprets this as requiring:
-$$\text{selection\_special\_1} \land \text{selection\_special\_2} \land \text{selection\_special\_3}$$
-This erroneously demands that a single process event's `Image` must simultaneously end with `cmd.exe` AND `powershell.exe` — a physical impossibility for a single process creation event. Consequently, Chainsaw fails to fire on 489 legitimate threat events. `null-sigma` evaluates heterogeneous list mappings with native spec compliance, guaranteeing zero false negatives.
+*For complete verifiable terminal outputs (current build + historical `v0.1.5` soak runs), hardware specs, and multi-category results (`Registry`, `File`, `Network/DNS`, `PowerShell`), see [`EMPIRICAL_PROOF.md`](EMPIRICAL_PROOF.md).*
 
-### Matcher Latency & Throughput (Single-Core Head-to-Head)
+### Tier B End-to-End CLI Performance (Historical `2026-07-13`, Apple M4, 100k Events)
 
-Measured on Intel Core i7-7700HQ (2.80 GHz base, 3.80 GHz boost, 4 physical cores, 8 logical SMT) over 1,110 common SigmaHQ rules:
-
-| Workload | `null-sigma` v0.1.5 | `rsigma-eval` v0.27.0 | `tau-engine` (Chainsaw) | `sigma-rust` v0.2.0 | Measured Advantage |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Benign Telemetry (`chrome.exe`)** | **19.22 µs** (52,029 EPS) | 21.92 µs (45,620 EPS) | 523.93 µs (1,909 EPS) | 12,176.40 µs (82 EPS) | **`null-sigma` (1.14× vs rsigma, 27.3× vs tau, 634× vs sigma-rust)** |
-| **Attack Telemetry (5 Matching Rules)** | **39.44 µs** (25,355 EPS) | 79.40 µs (12,594 EPS) | 654.23 µs (1,529 EPS) | 18,561.62 µs (54 EPS) | **`null-sigma` (2.01× vs rsigma, 16.6× vs tau, 471× vs sigma-rust)** |
-| **Mixed Telemetry Stream (10k evals)** | **35.35 µs** (28,285 EPS) | 40.54 µs (24,670 EPS) | 1,122.14 µs (891 EPS) | 14,384.99 µs (70 EPS)* | **`null-sigma` (1.15× vs rsigma, 31.7× vs tau, 407× vs sigma-rust)** |
-| **Linear Scan (64 KiB Payload)** | **255.60 µs** (244.5 MiB/s) | 1,317.20 µs (47.5 MiB/s) | 16,223.07 µs (3.85 MiB/s) | 4,201,614.40 µs (0.01 MiB/s) | **`null-sigma` (5.15× vs rsigma, 63.5× vs tau, 16,438× vs sigma-rust)** |
-| **Bypassed Rejection (64 KiB Payload)** | **1.02 µs** (977,813 EPS) | 640.24 µs (1,562 EPS) | N/A (unindexed triage) | N/A (unindexed triage) | **`null-sigma` (626× faster, $O(1)$ fast prune)** |
-
-*\* Sampled over 50 events in `prof_benign` due to `sigma-rust` unindexed runtime constraints.*
-
-*For complete verifiable terminal outputs, hardware specs, and methodology, see [`EMPIRICAL_PROOF.md`](EMPIRICAL_PROOF.md).*
-
-### Tier B End-to-End CLI Performance (100,000 Events)
-
-Hyperfine measurement across 100,000 JSONL events comparing end-to-end ingest, parsing, evaluation, and reporting:
+Dated `hyperfine` measurement across `100,000` JSONL events on Apple M4 comparing end-to-end count-only harness wall clock (`null_sigma_run`) against Hayabusa `3.9.0` and Chainsaw `2.13.1` (`2026-07-13`; for Linux `null-sigma-cli` alert-emitting `hyperfine` benchmarks, see [`PERFORMANCE.md §11.12`](PERFORMANCE.md#1112-tier-b-product--null-sigma-cli-hyperfine--harness-tier-b)):
 
 ![Tier B CLI End-to-End Latency: 100,000 JSONL process_creation events](assets/tier_b.svg)
 
@@ -290,7 +264,7 @@ Hyperfine measurement across 100,000 JSONL events comparing end-to-end ingest, p
 | **Pattern** | `re` (with flags `re\|i`, `re\|m`, `re\|s`), `cidr` | Pre-compiled regex and IP subnet CIDR matching |
 | **Quantifier** | `all` | Requires all condition values to match |
 | **Transform** | `base64`, `base64offset`, `wide`, `windash` | Multi-offset base64, UTF-16LE, and typographic dash expansion |
-| **Numeric** | `gt`, `gte`, `lt`, `lte` | Integer comparisons (with `i64` precision) |
+| **Numeric** | `gt`, `gte`, `lt`, `lte` | Numeric comparisons (`i64` exact integer domain + finite `f64` floats) |
 | **Existence** | `exists` | Field presence validation |
 | **Field Reference** | `fieldref` | Compares one event field directly against another (Sigma v2) |
 
@@ -342,21 +316,26 @@ for h in handles {
 
 ## Testing & Quality Assurance
 
-Every release and commit is validated against an extensive workspace test harness (308 tests across 9 targets):
+Every release and commit is validated against an automated workspace test suite (**331 tests passing** across root crate, doctests, CLI, and harness):
 
-```
-$ cargo test --all-targets --features json
+```text
+$ cargo test --all-targets --features json && cargo test --doc --features json
+$ cargo test --manifest-path cli/Cargo.toml && cargo test --manifest-path harness/Cargo.toml
 
-running 308 tests across 9 workspace targets:
-   40  library unit tests (src/lib.rs)
-    2  allocation regression tests (tests/allocation_tests.rs)
+running 331 tests across workspace crates:
+   45  library unit tests (src/)
+    3  allocation & TLS pool retention tests (tests/allocation_tests.rs)
+    3  checked DecisionTape bytecode limit tests (tests/condition_limits_tests.rs)
    10  corpus replay tests (tests/corpus_tests.rs)
-   30  JSON feature integration tests (tests/json_tests.rs)
+   31  JSON flattening & strict collision tests (tests/json_tests.rs)
    14  generative property suites (tests/property_tests.rs)
+    4  untrusted rule resource limit tests (tests/resource_limits_tests.rs)
   192  SigmaHQ integration tests (tests/sigma_tests.rs)
+    6  pinned specification edge-case & regression tests (tests/spec_edge_cases.rs)
+    2  Unicode Bloom differential parity tests (tests/unicode_bloom_tests.rs)
     3  documentation tests (src/{lib,engine,json}.rs)
-    6  harness runner trust tests (harness/tests/runner_trust.rs)
-   11  harness and CLI unit tests
+    5  product CLI tests (3 unit + 2 schema integration in cli/)
+   13  harness unit & runner_trust integration tests (harness/)
 ```
 
 ### Proptest Property Invariants
@@ -378,11 +357,12 @@ running 308 tests across 9 workspace targets:
 
 ## Safety Guarantees
 
-- **Zero `unsafe` Code:** `#![forbid(unsafe_code)]` enforced at the crate root.
-- **No C / FFI Dependencies:** 100% pure Rust for predictable cross-compilation and memory safety.
+- **Zero `unsafe` in Published Core Crate:** `#![forbid(unsafe_code)]` is compiler-enforced across the published `null-sigma` library crate (`src/`). `cli/src/` contains zero `unsafe` blocks, and repository `unsafe` code exists strictly in non-published integration test `GlobalAlloc` tracking ([`tests/allocation_tests.rs`](tests/allocation_tests.rs)) and Windows RSS queries in harness benchmarks ([`stress_gauntlet.rs`](harness/src/bin/stress_gauntlet.rs), [`stress_soak.rs`](harness/src/bin/stress_soak.rs), [`titan_gauntlet.rs`](harness/src/bin/titan_gauntlet.rs)).
+- **No C / FFI Dependencies in Core:** 100% pure Rust for predictable cross-compilation and memory safety.
+- **Bounded Resource Ingestion:** Untrusted YAML (`ParseLimits`, `RuleLoadLimits`), decision bytecode (`MAX_DECISION_OPS`, `MAX_RULE_IDENTIFIERS`, `MAX_QUANTIFIER_LISTS`, `MAX_QUANTIFIER_LIST_LEN`), JSON dotted-path flattening (`CollisionPolicy::StrictReject`), and regex DFA compilation sizes are strictly bounded with typed errors and atomic failure rollback.
 - **Fail Loud, Never Fail Silent:** Malformed YAML returns `ParseError`, invalid conditions return `CompileError`, and invalid regex patterns return `EngineError::InvalidRegex` at load time.
-- **Zero Warnings:** Enforced across root, tests, harness, and CLI with `cargo clippy --all-targets -- -D warnings`.
-- **`#![deny(missing_docs)]`:** All public APIs and types are fully documented.
+- **Zero Warnings:** Enforced across workspace targets with `cargo clippy --all-targets --features json -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features json`.
+- **`#![deny(missing_docs)]`:** All public APIs and types are documented.
 
 ---
 
@@ -392,12 +372,13 @@ running 308 tests across 9 workspace targets:
 |---|:---:|---|
 | `json` | Off | Nested JSON event ingestion (`evaluate_json`, `flatten_str`) via `serde_json` |
 
-Minimal dependencies:
+Minimal direct dependencies (`Cargo.toml`):
 
 | Crate | Purpose |
 |---|---|
 | `serde` + `serde_norway` | YAML deserialization into `SigmaRule` |
-| `regex` | Regular expression evaluation for `\|re` modifiers |
+| `regex` | Pre-compiled regex matching for `\|re` modifiers |
+| `regex-syntax` | Static AST extraction of mandatory literals for `Bloom256` prefiltering |
 | `serde_json` | Optional flattening layer for nested JSON events (`json` feature only) |
 
 ---

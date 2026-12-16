@@ -45,7 +45,8 @@ In-scope vulnerabilities include:
 - Panics or silent detection loss on malformed JSONL ingest (CLI / harness)
 - Regex denial-of-service via crafted `|re` patterns
 - Incorrect detection results (false negatives) that could allow evasion
-- Memory safety issues (though the crate uses `#![forbid(unsafe_code)]`)
+- Memory safety issues (the published `null-sigma` library enforces `#![forbid(unsafe_code)]` at crate root; `unsafe` blocks exist only in test-only `GlobalAlloc` accounting in `tests/allocation_tests.rs` and Windows RSS FFI queries in `harness/src/bin/{stress_gauntlet,stress_soak,titan_gauntlet}.rs`)
+- Untrusted rule / JSON ingestion DoS (bounded by `RuleLoadLimits`, `ParseLimits`, `MAX_DECISION_OPS`, and `CollisionPolicy::StrictReject`)
 
 Out of scope:
 - Issues in upstream dependencies (report directly to those crates)
