@@ -15,10 +15,11 @@
 //      to ~5-15 candidates in O(1) time without full table scans.
 //   3. Canonical Field-Presence Bitmask: 64-bit mask of required canonical fields; rules
 //      demanding fields absent from the event are skipped in 1 bitwise instruction.
-//   4. Sub-256 Vectorized Bigram Bloom Filter: 256-bit SIMD/vectorized filter rejecting
-//      substring non-matches in 4 bitwise AND instructions (<1 cycle).
+//   4. 256-Bit Vectorized Bigram Bloom Filter (`Bloom256`): `[u64; 4]` rolling
+//      bigram filter rejecting substring non-matches in 4 `u64` bitwise checks
+//      (skipped conservatively for non-ASCII strings to preserve Unicode soundness).
 //   5. Flat Register Decision Tape: Contiguous linear bytecode interpreter with
-//      single-cycle MatchMode jump tables replacing recursive AST tree-walking.
+//      `MatchMode` jump tables replacing recursive AST tree-walking.
 // =============================================================================
 
 use crate::bitset::RuleBitSet;
@@ -30,7 +31,7 @@ use crate::event_view::EventView;
 use crate::fieldmap::FieldMapping;
 use crate::fold::{fold_key, fold_value};
 use crate::matcher::{match_identifier_on_view, match_identifier_with_cache_on_view};
-use crate::parser::{parse_rule, parse_rules, ParseError};
+use crate::parser::{parse_rule_with_limits, parse_rules_with_limits, ParseError, ParseLimits};
 use crate::types::{
     ConditionExpr, EvalResult, RuleMatch, SearchIdentifier, SigmaRule, ValueMatchCache,
     ValueModifier,
@@ -116,6 +117,44 @@ impl EvalScratch {
     }
 }
 
+/// Inspect the current thread-local `EventScratch` pool retention counts `(keys, vecs, value_strings, char_vecs)`.
+#[doc(hidden)]
+#[must_use]
+pub fn thread_local_scratch_retention() -> (usize, usize, usize, usize) {
+    EVAL_SCRATCH.with(|cell| cell.borrow().event_scratch.retained_pool_counts())
+}
+
+/// Default maximum regex pattern length in bytes for `|re` conditions.
+pub const MAX_REGEX_PATTERN_BYTES: usize = 2_048;
+/// Default maximum compiled regex NFA/DFA size limit in bytes (1 MiB).
+pub const MAX_REGEX_SIZE_LIMIT: usize = 1_048_576;
+/// Default maximum total compiled rules loaded into a single [`SigmaEngine`].
+pub const MAX_TOTAL_RULES: usize = 65_536;
+
+/// Configurable resource limits for untrusted rule parsing and engine loading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleLoadLimits {
+    /// Parser resource caps for YAML bytes, identifiers, groups, conditions, and values.
+    pub parse: ParseLimits,
+    /// Maximum length in bytes of a single `|re` regex pattern string.
+    pub max_regex_pattern_bytes: usize,
+    /// Maximum compiled regex NFA/DFA memory budget (`RegexBuilder::size_limit`).
+    pub max_regex_size_limit: usize,
+    /// Maximum total compiled rules held in one [`SigmaEngine`].
+    pub max_total_rules: usize,
+}
+
+impl Default for RuleLoadLimits {
+    fn default() -> Self {
+        Self {
+            parse: ParseLimits::default(),
+            max_regex_pattern_bytes: MAX_REGEX_PATTERN_BYTES,
+            max_regex_size_limit: MAX_REGEX_SIZE_LIMIT,
+            max_total_rules: MAX_TOTAL_RULES,
+        }
+    }
+}
+
 /// Errors that can occur when loading or compiling a Sigma rule into the engine.
 #[derive(Debug)]
 pub enum EngineError {
@@ -132,6 +171,21 @@ pub enum EngineError {
         /// The regex compiler's error message.
         error: String,
     },
+    /// A `|re` pattern exceeded [`RuleLoadLimits::max_regex_pattern_bytes`]
+    /// or [`RuleLoadLimits::max_regex_size_limit`].
+    RegexTooLarge {
+        /// Actual byte length of the regex pattern.
+        pattern_bytes: usize,
+        /// Configured pattern length limit.
+        max_bytes: usize,
+    },
+    /// Loading another rule would exceed [`RuleLoadLimits::max_total_rules`].
+    RuleLimitExceeded {
+        /// Resulting rule count attempted.
+        count: usize,
+        /// Configured engine rule capacity.
+        max_rules: usize,
+    },
 }
 
 impl std::fmt::Display for EngineError {
@@ -141,6 +195,21 @@ impl std::fmt::Display for EngineError {
             EngineError::Compile(e) => write!(f, "Compile error: {e}"),
             EngineError::InvalidRegex { pattern, error } => {
                 write!(f, "Invalid |re pattern '{pattern}': {error}")
+            }
+            EngineError::RegexTooLarge {
+                pattern_bytes,
+                max_bytes,
+            } => {
+                write!(
+                    f,
+                    "Regex pattern ({pattern_bytes} bytes) exceeds maximum of {max_bytes} bytes"
+                )
+            }
+            EngineError::RuleLimitExceeded { count, max_rules } => {
+                write!(
+                    f,
+                    "Engine rule count ({count}) exceeds maximum of {max_rules} rules"
+                )
             }
         }
     }
@@ -183,7 +252,7 @@ struct RuleHotData {
     prod_hash: u32,
     /// FNV-1a hash of the required logsource service (lowercased). 0 = wildcard.
     svc_hash: u32,
-    /// Canonical field bit index for mandatory bloom (e.g. 0 for CommandLine, 255 = none).
+    /// Canonical field bit index for mandatory bloom (e.g. 0 for `CommandLine`, 255 = none).
     bloom_field: u8,
     /// Explicit padding to ensure 64-byte struct layout and 32-byte alignment for Bloom256.
     _pad: [u8; 11],
@@ -191,6 +260,9 @@ struct RuleHotData {
     /// MUST be a superset of this bloom, or the rule is rejected in 4 instructions.
     mandatory_bloom: Bloom256,
 }
+
+const _: () = assert!(std::mem::size_of::<RuleHotData>() == 64);
+const _: () = assert!(std::mem::align_of::<RuleHotData>() == 64);
 
 /// 32-bit FNV-1a hash for logsource comparison, case-insensitive.
 /// The empty string hashes to the FNV offset basis (non-zero), so 0 is safe
@@ -268,18 +340,18 @@ pub struct SigmaEngine {
     /// (no `HashMap` inline on every rule — cache-friendly at 1000+ rules).
     /// Only accessed when `CompiledRule::has_regex` is true.
     rule_regex_maps: Vec<HashMap<String, regex::Regex>>,
-    /// Cache-friendly 24-byte hot data for the prefilter loop. Parallel to `rules`.
-    /// 1000 rules × 24 bytes = 24 KB — guaranteed to fit in L1 cache (64 KB).
+    /// Cacheline-aligned 64-byte hot data for the prefilter loop. Parallel to `rules`.
+    /// 1,000 rules × 64 bytes = 64 KB (fits per-core L2 / large L1d cache without cache-line splits).
     hot_data: Vec<RuleHotData>,
     /// Inverted index for primary binary basenames: lowercased image basename -> rule indices.
     image_discriminator_index: HashMap<String, Vec<u32>>,
     /// Inverted index for parent binary basenames: lowercased parent image basename -> rule indices.
     parent_image_discriminator_index: HashMap<String, Vec<u32>>,
-    /// Inverted index for basenames across any process field (Image, OriginalFileName, ParentImage).
+    /// Inverted index for basenames across any process field (`Image`, `OriginalFileName`, `ParentImage`).
     process_discriminator_index: HashMap<String, Vec<u32>>,
     /// Inverted index for loaded image basenames (Sysmon EID 7 / driver load).
     image_loaded_discriminator_index: HashMap<String, Vec<u32>>,
-    /// Inverted index for EventID (Windows Security, Sysmon, PowerShell, etc.).
+    /// Inverted index for `EventID` (Windows Security, Sysmon, PowerShell, etc.).
     event_id_discriminator_index: HashMap<u32, Vec<u32>>,
     /// Inverted index for pipe names (Sysmon EID 17/18).
     pipe_name_discriminator_index: HashMap<String, Vec<u32>>,
@@ -306,9 +378,137 @@ pub struct SigmaEngine {
     unconstrained_mask: RuleBitSet,
     /// Sound prefilter branch feasibility checks for positive identifiers. Parallel to `rules`.
     rule_feasibility: Vec<crate::discriminator::RuleFeasibility>,
+    /// Resource limits enforced on rule parsing and compilation.
+    limits: RuleLoadLimits,
+}
+
+/// Fold `s` to Unicode lowercase into `buf` with zero heap allocation (beyond
+/// reusing `buf`'s existing capacity). Uses a tight byte loop for ASCII inputs.
+#[inline]
+fn fold_str_into(buf: &mut String, s: &str) {
+    buf.clear();
+    if s.is_ascii() {
+        buf.reserve(s.len());
+        for b in s.bytes() {
+            buf.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        for ch in s.chars() {
+            for lc in ch.to_lowercase() {
+                buf.push(lc);
+            }
+        }
+    }
+}
+
+/// Extract the trimmed, Unicode-lowercased path basename of `raw` into `buf`.
+/// Returns `false` if the extracted component is empty.
+#[inline]
+fn fold_basename_into(buf: &mut String, raw: &str) -> bool {
+    let s = raw.trim();
+    let comp = match s.rfind(['\\', '/']) {
+        Some(pos) => &s[pos + 1..],
+        None => s,
+    };
+    if comp.is_empty() {
+        return false;
+    }
+    fold_str_into(buf, comp);
+    true
+}
+
+/// Invoke `f(idx)` for every value index in `view` mapped to canonical `slot`.
+#[inline]
+fn for_each_slot_index<F>(view: &EventView, slot: u8, event_fields_mask: u64, mut f: F)
+where
+    F: FnMut(usize),
+{
+    if (event_fields_mask & (1u64 << slot)) == 0 {
+        return;
+    }
+    let view_slot = view.canonical_slot(slot);
+    if view_slot != u32::MAX {
+        f(view_slot as usize);
+        return;
+    }
+    if let Some(field_name) = crate::field_mask::bit_field(slot) {
+        if let Some(indices) = view.field_indices(field_name) {
+            for &idx in indices {
+                f(idx);
+            }
+        }
+    }
+}
+
+/// Return `true` if `f(view, idx)` holds for ANY value in `view` mapped to `slot`.
+#[inline]
+fn any_slot_index_mut<F>(view: &mut EventView, slot: u8, event_fields_mask: u64, mut f: F) -> bool
+where
+    F: FnMut(&mut EventView, usize) -> bool,
+{
+    if (event_fields_mask & (1u64 << slot)) == 0 {
+        return false;
+    }
+    let view_slot = view.canonical_slot(slot);
+    if view_slot != u32::MAX {
+        return f(view, view_slot as usize);
+    }
+    let mut stack = [0usize; 8];
+    let heap: Vec<usize>;
+    let indices: &[usize] = match crate::field_mask::bit_field(slot)
+        .and_then(|field_name| view.field_indices(field_name))
+    {
+        Some(stored) if stored.len() <= 8 => {
+            stack[..stored.len()].copy_from_slice(stored);
+            &stack[..stored.len()]
+        }
+        Some(stored) => {
+            heap = stored.to_vec();
+            &heap
+        }
+        None => return true, // Soundness fallback: never false-negative if unresolvable
+    };
+    indices.iter().any(|&idx| f(view, idx))
+}
+
+#[inline]
+fn any_basename_matches<F>(view: &EventView, slot: u8, matches: F) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    let Some(field_name) = crate::field_mask::bit_field(slot) else {
+        return true;
+    };
+    let Some(indices) = view.field_indices(field_name) else {
+        return false;
+    };
+    let mut scratch = String::new();
+    indices
+        .iter()
+        .any(|&idx| fold_basename_into(&mut scratch, view.raw_at(idx)) && matches(scratch.as_str()))
 }
 
 #[inline(always)]
+#[allow(clippy::inline_always)]
+fn eval_basename_check<F>(
+    view: &EventView,
+    slot: u8,
+    event_fields_mask: u64,
+    single_buf: &str,
+    matches: F,
+) -> bool
+where
+    F: Fn(&str) -> bool,
+{
+    if view.canonical_slot(slot) == u32::MAX && (event_fields_mask & (1u64 << slot)) != 0 {
+        any_basename_matches(view, slot, matches)
+    } else {
+        !single_buf.is_empty() && matches(single_buf)
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
 fn eval_single_check(
     check: &crate::discriminator::SingleCheck,
     view: &mut EventView,
@@ -319,45 +519,42 @@ fn eval_single_check(
 ) -> bool {
     match check {
         crate::discriminator::SingleCheck::ImageBasename(base) => {
-            !image_base_buf.is_empty() && image_base_buf == base.as_str()
+            eval_basename_check(view, 1, event_fields_mask, image_base_buf, |s| {
+                s == base.as_str()
+            })
         }
         crate::discriminator::SingleCheck::ImageBasenameSet(bases) => {
-            !image_base_buf.is_empty() && bases.iter().any(|b| b.as_str() == image_base_buf)
+            eval_basename_check(view, 1, event_fields_mask, image_base_buf, |s| {
+                bases.iter().any(|b| b.as_str() == s)
+            })
         }
         crate::discriminator::SingleCheck::ParentImageBasename(base) => {
-            !parent_image_base_buf.is_empty() && parent_image_base_buf == base.as_str()
+            eval_basename_check(view, 2, event_fields_mask, parent_image_base_buf, |s| {
+                s == base.as_str()
+            })
         }
         crate::discriminator::SingleCheck::ParentImageBasenameSet(bases) => {
-            !parent_image_base_buf.is_empty()
-                && bases.iter().any(|b| b.as_str() == parent_image_base_buf)
+            eval_basename_check(view, 2, event_fields_mask, parent_image_base_buf, |s| {
+                bases.iter().any(|b| b.as_str() == s)
+            })
         }
         crate::discriminator::SingleCheck::OriginalFileBasename(base) => {
-            !orig_file_base_buf.is_empty() && orig_file_base_buf == base.as_str()
+            eval_basename_check(view, 4, event_fields_mask, orig_file_base_buf, |s| {
+                s == base.as_str()
+            })
         }
         crate::discriminator::SingleCheck::OriginalFileBasenameSet(bases) => {
-            !orig_file_base_buf.is_empty() && bases.iter().any(|b| b.as_str() == orig_file_base_buf)
+            eval_basename_check(view, 4, event_fields_mask, orig_file_base_buf, |s| {
+                bases.iter().any(|b| b.as_str() == s)
+            })
         }
         crate::discriminator::SingleCheck::FieldPresent(slot) => {
             (event_fields_mask & (1u64 << *slot)) != 0
         }
         crate::discriminator::SingleCheck::FieldNonAscii(slot) => {
-            if (event_fields_mask & (1u64 << *slot)) == 0 {
-                return false;
-            }
-            let idx = {
-                let view_slot = view.canonical_slot(*slot);
-                if view_slot != u32::MAX {
-                    Some(view_slot as usize)
-                } else {
-                    crate::field_mask::bit_field(*slot)
-                        .and_then(|field_name| view.first_index_for_folded_field(field_name))
-                }
-            };
-            if let Some(i) = idx {
-                !view.raw_at(i).is_ascii()
-            } else {
-                false
-            }
+            any_slot_index_mut(view, *slot, event_fields_mask, |v, i| {
+                !v.raw_at(i).is_ascii()
+            })
         }
         crate::discriminator::SingleCheck::All(subchecks) => subchecks.iter().all(|sc| {
             eval_single_check(
@@ -370,50 +567,23 @@ fn eval_single_check(
             )
         }),
         crate::discriminator::SingleCheck::FieldBloom { slot, bloom } => {
-            if (event_fields_mask & (1u64 << *slot)) == 0 {
-                return false;
-            }
-            let idx = {
-                let view_slot = view.canonical_slot(*slot);
-                if view_slot != u32::MAX {
-                    Some(view_slot as usize)
-                } else {
-                    crate::field_mask::bit_field(*slot)
-                        .and_then(|field_name| view.first_index_for_folded_field(field_name))
-                }
-            };
-            if let Some(i) = idx {
-                view.ensure_bloom(i);
-                bloom.is_subset_of(&view.bloom_at(i))
-            } else {
-                true
-            }
+            any_slot_index_mut(view, *slot, event_fields_mask, |v, i| {
+                v.ensure_bloom(i);
+                bloom.is_subset_of(&v.bloom_at(i))
+            })
         }
         crate::discriminator::SingleCheck::FieldBloomAny { slot, blooms } => {
-            if (event_fields_mask & (1u64 << *slot)) == 0 {
-                return false;
-            }
-            let idx = {
-                let view_slot = view.canonical_slot(*slot);
-                if view_slot != u32::MAX {
-                    Some(view_slot as usize)
-                } else {
-                    crate::field_mask::bit_field(*slot)
-                        .and_then(|field_name| view.first_index_for_folded_field(field_name))
-                }
-            };
-            if let Some(i) = idx {
-                view.ensure_bloom(i);
-                let field_bloom = view.bloom_at(i);
+            any_slot_index_mut(view, *slot, event_fields_mask, |v, i| {
+                v.ensure_bloom(i);
+                let field_bloom = v.bloom_at(i);
                 blooms.iter().any(|b| b.is_subset_of(&field_bloom))
-            } else {
-                true
-            }
+            })
         }
     }
 }
 
 #[inline(always)]
+#[allow(clippy::inline_always)]
 fn eval_branch_check(
     check: &crate::discriminator::BranchCheck,
     view: &mut EventView,
@@ -446,6 +616,7 @@ fn eval_branch_check(
 }
 
 #[inline(always)]
+#[allow(clippy::inline_always)]
 fn rule_feasibility_passes(
     feas: &crate::discriminator::RuleFeasibility,
     possible_mask: u32,
@@ -460,6 +631,7 @@ fn rule_feasibility_passes(
 }
 
 #[inline(always)]
+#[allow(clippy::inline_always)]
 fn parse_ascii_u32(s: &str) -> Option<u32> {
     let bytes = s.trim().as_bytes();
     if bytes.is_empty() || bytes.len() > 10 {
@@ -476,38 +648,31 @@ fn parse_ascii_u32(s: &str) -> Option<u32> {
 }
 
 impl SigmaEngine {
-    /// Create a new empty Sigma engine with default field mappings.
+    /// Create a new empty Sigma engine with default field mappings and resource limits.
     /// Covers Sysmon, Windows Security, Linux auditd, and generic fields.
     #[must_use]
     pub fn new() -> Self {
-        SigmaEngine {
-            rules: Vec::new(),
-            field_mapping: FieldMapping::new(),
-            rule_regex_maps: Vec::new(),
-            hot_data: Vec::new(),
-            image_discriminator_index: HashMap::new(),
-            parent_image_discriminator_index: HashMap::new(),
-            process_discriminator_index: HashMap::new(),
-            image_loaded_discriminator_index: HashMap::new(),
-            event_id_discriminator_index: HashMap::new(),
-            pipe_name_discriminator_index: HashMap::new(),
-            query_name_discriminator_index: HashMap::new(),
-            target_filename_discriminator_index: HashMap::new(),
-            description_discriminator_index: HashMap::new(),
-            product_discriminator_index: HashMap::new(),
-            company_discriminator_index: HashMap::new(),
-            wildcard_unconstrained: RuleBitSet::default(),
-            category_unconstrained: HashMap::new(),
-            service_unconstrained: HashMap::new(),
-            product_unconstrained: HashMap::new(),
-            unconstrained_mask: RuleBitSet::default(),
-            rule_feasibility: Vec::new(),
-        }
+        Self::with_field_mapping_and_limits(FieldMapping::new(), RuleLoadLimits::default())
     }
 
-    /// Create a new engine with a custom field mapping.
+    /// Create a new empty Sigma engine enforcing custom [`RuleLoadLimits`].
+    #[must_use]
+    pub fn with_limits(limits: RuleLoadLimits) -> Self {
+        Self::with_field_mapping_and_limits(FieldMapping::new(), limits)
+    }
+
+    /// Create a new engine with a custom field mapping and default limits.
     #[must_use]
     pub fn with_field_mapping(field_mapping: FieldMapping) -> Self {
+        Self::with_field_mapping_and_limits(field_mapping, RuleLoadLimits::default())
+    }
+
+    /// Create a new engine with custom field mapping and custom [`RuleLoadLimits`].
+    #[must_use]
+    pub fn with_field_mapping_and_limits(
+        field_mapping: FieldMapping,
+        limits: RuleLoadLimits,
+    ) -> Self {
         SigmaEngine {
             rules: Vec::new(),
             field_mapping,
@@ -530,11 +695,19 @@ impl SigmaEngine {
             product_unconstrained: HashMap::new(),
             unconstrained_mask: RuleBitSet::default(),
             rule_feasibility: Vec::new(),
+            limits,
         }
+    }
+
+    /// Return the active [`RuleLoadLimits`] enforced by this engine.
+    #[must_use]
+    pub const fn limits(&self) -> RuleLoadLimits {
+        self.limits
     }
 
     /// Returns the counts of (image-indexed keys, parent-image-indexed keys, unconstrained rules).
     #[doc(hidden)]
+    #[must_use]
     pub fn discriminator_stats(&self) -> (usize, usize, usize) {
         (
             self.image_discriminator_index.len(),
@@ -545,6 +718,7 @@ impl SigmaEngine {
 
     /// Returns extended discriminator stats: (image, parent_image, image_loaded, event_id, pipe_name, query_name, target_filename, unconstrained).
     #[doc(hidden)]
+    #[must_use]
     pub fn extended_discriminator_stats(
         &self,
     ) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
@@ -562,36 +736,42 @@ impl SigmaEngine {
 
     /// Returns the indices of rules currently in `unconstrained_mask`.
     #[doc(hidden)]
+    #[must_use]
     pub fn unconstrained_rule_indices(&self) -> Vec<usize> {
         self.unconstrained_mask.iter_set_bits().collect()
     }
 
     /// Returns the identifiers of a compiled rule by index.
     #[doc(hidden)]
+    #[must_use]
     pub fn rule_identifiers(&self, idx: usize) -> &[crate::types::SearchIdentifier] {
         &self.rules[idx].identifiers
     }
 
     /// Returns the logsource category of a compiled rule by index.
     #[doc(hidden)]
+    #[must_use]
     pub fn rule_category(&self, idx: usize) -> Option<&str> {
         self.rules[idx].rule.logsource.category.as_deref()
     }
 
     /// Returns the logsource product of a compiled rule by index.
     #[doc(hidden)]
+    #[must_use]
     pub fn rule_product(&self, idx: usize) -> Option<&str> {
         self.rules[idx].rule.logsource.product.as_deref()
     }
 
     /// Returns the logsource service of a compiled rule by index.
     #[doc(hidden)]
+    #[must_use]
     pub fn rule_service(&self, idx: usize) -> Option<&str> {
         self.rules[idx].rule.logsource.service.as_deref()
     }
 
     /// Returns (title, bloom_field, mandatory_bloom.is_empty()) for rule at idx.
     #[doc(hidden)]
+    #[must_use]
     pub fn rule_debug_info(&self, idx: usize) -> (&str, u8, bool) {
         (
             self.rules[idx].rule.title.as_str(),
@@ -602,6 +782,7 @@ impl SigmaEngine {
 
     /// Returns the precomputed branch checks for the rule at idx as strings.
     #[doc(hidden)]
+    #[must_use]
     pub fn rule_branch_checks_debug(&self, idx: usize) -> Vec<String> {
         self.rule_feasibility[idx]
             .checks
@@ -611,6 +792,7 @@ impl SigmaEngine {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub fn debug_rule_feasibility(
         &self,
         rule_idx: usize,
@@ -636,30 +818,23 @@ impl SigmaEngine {
             let event_fields_mask = view.present_fields_mask();
 
             let image_idx = view.canonical_slot(1);
-            if image_idx != u32::MAX {
-                let s = view.raw_at(image_idx as usize).trim();
-                let comp = match s.rfind(['\\', '/']) {
-                    Some(pos) => &s[pos + 1..],
-                    None => s,
-                };
-                discriminator_buf.clear();
-                for b in comp.bytes() {
-                    discriminator_buf.push(b.to_ascii_lowercase() as char);
-                }
+            if image_idx != u32::MAX
+                && fold_basename_into(discriminator_buf, view.raw_at(image_idx as usize))
+            {
                 image_base_buf.push_str(discriminator_buf.as_str());
             }
 
+            let pimg_idx = view.canonical_slot(2);
+            if pimg_idx != u32::MAX
+                && fold_basename_into(discriminator_buf, view.raw_at(pimg_idx as usize))
+            {
+                parent_image_base_buf.push_str(discriminator_buf.as_str());
+            }
+
             let orig_idx = view.canonical_slot(4);
-            if orig_idx != u32::MAX {
-                let s = view.raw_at(orig_idx as usize).trim();
-                let comp = match s.rfind(['\\', '/']) {
-                    Some(pos) => &s[pos + 1..],
-                    None => s,
-                };
-                discriminator_buf.clear();
-                for b in comp.bytes() {
-                    discriminator_buf.push(b.to_ascii_lowercase() as char);
-                }
+            if orig_idx != u32::MAX
+                && fold_basename_into(discriminator_buf, view.raw_at(orig_idx as usize))
+            {
                 orig_file_base_buf.push_str(discriminator_buf.as_str());
             }
 
@@ -684,7 +859,11 @@ impl SigmaEngine {
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::inline_always,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
     fn populate_candidate_mask(
         &self,
         view: &mut EventView,
@@ -721,68 +900,9 @@ impl SigmaEngine {
         }
 
         // 2. Image / Process binary basename
-        let image_idx = {
-            let slot = view.canonical_slot(1);
-            if slot != u32::MAX {
-                Some(slot as usize)
-            } else if (event_fields_mask & (1u64 << 1)) != 0 {
-                view.first_index_for_folded_field("image")
-            } else {
-                None
-            }
-        };
-        if let Some(idx) = image_idx {
-            let raw = view.raw_at(idx);
-            let s = raw.trim();
-            let comp = match s.rfind(['\\', '/']) {
-                Some(pos) => &s[pos + 1..],
-                None => s,
-            };
-            if !comp.is_empty() {
-                discriminator_buf.clear();
-                for b in comp.bytes() {
-                    discriminator_buf.push(b.to_ascii_lowercase() as char);
-                }
+        for_each_slot_index(view, 1, event_fields_mask, |idx| {
+            if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
                 let key = discriminator_buf.as_str();
-                image_base_buf.push_str(key);
-                if let Some(rules) = self.image_discriminator_index.get(key) {
-                    for &r in rules {
-                        candidate_mask.set(r as usize);
-                    }
-                }
-                if let Some(rules) = self.process_discriminator_index.get(key) {
-                    for &r in rules {
-                        candidate_mask.set(r as usize);
-                    }
-                }
-            }
-        }
-
-        // 3. OriginalFileName
-        let orig_idx = {
-            let slot = view.canonical_slot(4);
-            if slot != u32::MAX {
-                Some(slot as usize)
-            } else if (event_fields_mask & (1u64 << 4)) != 0 {
-                view.first_index_for_folded_field("originalfilename")
-            } else {
-                None
-            }
-        };
-        if let Some(idx) = orig_idx {
-            let raw = view.raw_at(idx);
-            let s = raw.trim();
-            let comp = match s.rfind(['\\', '/']) {
-                Some(pos) => &s[pos + 1..],
-                None => s,
-            };
-            if !comp.is_empty() {
-                discriminator_buf.clear();
-                for b in comp.bytes() {
-                    discriminator_buf.push(b.to_ascii_lowercase() as char);
-                }
-                let key = discriminator_buf.as_str();
-                orig_file_base_buf.push_str(key);
                 if image_base_buf.is_empty() {
                     image_base_buf.push_str(key);
                 }
@@ -797,33 +917,38 @@ impl SigmaEngine {
                     }
                 }
             }
-        }
+        });
+
+        // 3. OriginalFileName
+        for_each_slot_index(view, 4, event_fields_mask, |idx| {
+            if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
+                let key = discriminator_buf.as_str();
+                if orig_file_base_buf.is_empty() {
+                    orig_file_base_buf.push_str(key);
+                }
+                if image_base_buf.is_empty() {
+                    image_base_buf.push_str(key);
+                }
+                if let Some(rules) = self.image_discriminator_index.get(key) {
+                    for &r in rules {
+                        candidate_mask.set(r as usize);
+                    }
+                }
+                if let Some(rules) = self.process_discriminator_index.get(key) {
+                    for &r in rules {
+                        candidate_mask.set(r as usize);
+                    }
+                }
+            }
+        });
 
         // 4. ParentImage
-        let pimg_idx = {
-            let slot = view.canonical_slot(2);
-            if slot != u32::MAX {
-                Some(slot as usize)
-            } else if (event_fields_mask & (1u64 << 2)) != 0 {
-                view.first_index_for_folded_field("parentimage")
-            } else {
-                None
-            }
-        };
-        if let Some(idx) = pimg_idx {
-            let raw = view.raw_at(idx);
-            let s = raw.trim();
-            let comp = match s.rfind(['\\', '/']) {
-                Some(pos) => &s[pos + 1..],
-                None => s,
-            };
-            if !comp.is_empty() {
-                discriminator_buf.clear();
-                for b in comp.bytes() {
-                    discriminator_buf.push(b.to_ascii_lowercase() as char);
-                }
+        for_each_slot_index(view, 2, event_fields_mask, |idx| {
+            if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
                 let key = discriminator_buf.as_str();
-                parent_image_base_buf.push_str(key);
+                if parent_image_base_buf.is_empty() {
+                    parent_image_base_buf.push_str(key);
+                }
                 if let Some(rules) = self.parent_image_discriminator_index.get(key) {
                     for &r in rules {
                         candidate_mask.set(r as usize);
@@ -835,32 +960,12 @@ impl SigmaEngine {
                     }
                 }
             }
-        }
+        });
 
         // 5. ImageLoaded (slot 39)
         if !self.image_loaded_discriminator_index.is_empty() {
-            let il_idx = {
-                let slot = view.canonical_slot(39);
-                if slot != u32::MAX {
-                    Some(slot as usize)
-                } else if (event_fields_mask & (1u64 << 39)) != 0 {
-                    view.first_index_for_folded_field("imageloaded")
-                } else {
-                    None
-                }
-            };
-            if let Some(idx) = il_idx {
-                let raw = view.raw_at(idx);
-                let s = raw.trim();
-                let comp = match s.rfind(['\\', '/']) {
-                    Some(pos) => &s[pos + 1..],
-                    None => s,
-                };
-                if !comp.is_empty() {
-                    discriminator_buf.clear();
-                    for b in comp.bytes() {
-                        discriminator_buf.push(b.to_ascii_lowercase() as char);
-                    }
+            for_each_slot_index(view, 39, event_fields_mask, |idx| {
+                if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
                     if let Some(rules) = self
                         .image_loaded_discriminator_index
                         .get(discriminator_buf.as_str())
@@ -870,19 +975,21 @@ impl SigmaEngine {
                         }
                     }
                 }
-            }
+            });
         }
 
-        // 6. EventID
+        // 6. EventID (both canonical `eventid` and alias `event_id`)
         if !self.event_id_discriminator_index.is_empty() {
-            let eid_val = view
-                .first_index_for_folded_field("eventid")
-                .or_else(|| view.first_index_for_folded_field("event_id"))
-                .and_then(|idx| parse_ascii_u32(view.raw_at(idx)));
-            if let Some(eid) = eid_val {
-                if let Some(rules) = self.event_id_discriminator_index.get(&eid) {
-                    for &r in rules {
-                        candidate_mask.set(r as usize);
+            for field_name in ["eventid", "event_id"] {
+                if let Some(indices) = view.field_indices(field_name) {
+                    for &idx in indices {
+                        if let Some(eid) = parse_ascii_u32(view.raw_at(idx)) {
+                            if let Some(rules) = self.event_id_discriminator_index.get(&eid) {
+                                for &r in rules {
+                                    candidate_mask.set(r as usize);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -890,28 +997,8 @@ impl SigmaEngine {
 
         // 7. PipeName (slot 28)
         if !self.pipe_name_discriminator_index.is_empty() {
-            let pipe_idx = {
-                let slot = view.canonical_slot(28);
-                if slot != u32::MAX {
-                    Some(slot as usize)
-                } else if (event_fields_mask & (1u64 << 28)) != 0 {
-                    view.first_index_for_folded_field("pipename")
-                } else {
-                    None
-                }
-            };
-            if let Some(idx) = pipe_idx {
-                let raw = view.raw_at(idx);
-                let s = raw.trim();
-                let comp = match s.rfind(['\\', '/']) {
-                    Some(pos) => &s[pos + 1..],
-                    None => s,
-                };
-                if !comp.is_empty() {
-                    discriminator_buf.clear();
-                    for b in comp.bytes() {
-                        discriminator_buf.push(b.to_ascii_lowercase() as char);
-                    }
+            for_each_slot_index(view, 28, event_fields_mask, |idx| {
+                if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
                     if let Some(rules) = self
                         .pipe_name_discriminator_index
                         .get(discriminator_buf.as_str())
@@ -921,28 +1008,15 @@ impl SigmaEngine {
                         }
                     }
                 }
-            }
+            });
         }
 
         // 8. QueryName (slot 27)
         if !self.query_name_discriminator_index.is_empty() {
-            let qn_idx = {
-                let slot = view.canonical_slot(27);
-                if slot != u32::MAX {
-                    Some(slot as usize)
-                } else if (event_fields_mask & (1u64 << 27)) != 0 {
-                    view.first_index_for_folded_field("queryname")
-                } else {
-                    None
-                }
-            };
-            if let Some(idx) = qn_idx {
+            for_each_slot_index(view, 27, event_fields_mask, |idx| {
                 let raw = view.raw_at(idx).trim();
                 if !raw.is_empty() {
-                    discriminator_buf.clear();
-                    for b in raw.bytes() {
-                        discriminator_buf.push(b.to_ascii_lowercase() as char);
-                    }
+                    fold_str_into(discriminator_buf, raw);
                     if let Some(rules) = self
                         .query_name_discriminator_index
                         .get(discriminator_buf.as_str())
@@ -952,33 +1026,13 @@ impl SigmaEngine {
                         }
                     }
                 }
-            }
+            });
         }
 
         // 9. TargetFilename (slot 18)
         if !self.target_filename_discriminator_index.is_empty() {
-            let tfn_idx = {
-                let slot = view.canonical_slot(18);
-                if slot != u32::MAX {
-                    Some(slot as usize)
-                } else if (event_fields_mask & (1u64 << 18)) != 0 {
-                    view.first_index_for_folded_field("targetfilename")
-                } else {
-                    None
-                }
-            };
-            if let Some(idx) = tfn_idx {
-                let raw = view.raw_at(idx);
-                let s = raw.trim();
-                let comp = match s.rfind(['\\', '/']) {
-                    Some(pos) => &s[pos + 1..],
-                    None => s,
-                };
-                if !comp.is_empty() {
-                    discriminator_buf.clear();
-                    for b in comp.bytes() {
-                        discriminator_buf.push(b.to_ascii_lowercase() as char);
-                    }
+            for_each_slot_index(view, 18, event_fields_mask, |idx| {
+                if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
                     if let Some(rules) = self
                         .target_filename_discriminator_index
                         .get(discriminator_buf.as_str())
@@ -988,28 +1042,15 @@ impl SigmaEngine {
                         }
                     }
                 }
-            }
+            });
         }
 
-        // 9. Description (slot 16)
+        // 10. Description (slot 16)
         if !self.description_discriminator_index.is_empty() {
-            let desc_idx = {
-                let slot = view.canonical_slot(16);
-                if slot != u32::MAX {
-                    Some(slot as usize)
-                } else if (event_fields_mask & (1u64 << 16)) != 0 {
-                    view.first_index_for_folded_field("description")
-                } else {
-                    None
-                }
-            };
-            if let Some(idx) = desc_idx {
+            for_each_slot_index(view, 16, event_fields_mask, |idx| {
                 let raw = view.raw_at(idx).trim();
                 if !raw.is_empty() {
-                    discriminator_buf.clear();
-                    for b in raw.bytes() {
-                        discriminator_buf.push(b.to_ascii_lowercase() as char);
-                    }
+                    fold_str_into(discriminator_buf, raw);
                     if let Some(rules) = self
                         .description_discriminator_index
                         .get(discriminator_buf.as_str())
@@ -1019,28 +1060,15 @@ impl SigmaEngine {
                         }
                     }
                 }
-            }
+            });
         }
 
-        // 10. Product (slot 15)
+        // 11. Product (slot 15)
         if !self.product_discriminator_index.is_empty() {
-            let prod_idx = {
-                let slot = view.canonical_slot(15);
-                if slot != u32::MAX {
-                    Some(slot as usize)
-                } else if (event_fields_mask & (1u64 << 15)) != 0 {
-                    view.first_index_for_folded_field("product")
-                } else {
-                    None
-                }
-            };
-            if let Some(idx) = prod_idx {
+            for_each_slot_index(view, 15, event_fields_mask, |idx| {
                 let raw = view.raw_at(idx).trim();
                 if !raw.is_empty() {
-                    discriminator_buf.clear();
-                    for b in raw.bytes() {
-                        discriminator_buf.push(b.to_ascii_lowercase() as char);
-                    }
+                    fold_str_into(discriminator_buf, raw);
                     if let Some(rules) = self
                         .product_discriminator_index
                         .get(discriminator_buf.as_str())
@@ -1050,28 +1078,15 @@ impl SigmaEngine {
                         }
                     }
                 }
-            }
+            });
         }
 
-        // 11. Company (slot 14)
+        // 12. Company (slot 14)
         if !self.company_discriminator_index.is_empty() {
-            let comp_idx = {
-                let slot = view.canonical_slot(14);
-                if slot != u32::MAX {
-                    Some(slot as usize)
-                } else if (event_fields_mask & (1u64 << 14)) != 0 {
-                    view.first_index_for_folded_field("company")
-                } else {
-                    None
-                }
-            };
-            if let Some(idx) = comp_idx {
+            for_each_slot_index(view, 14, event_fields_mask, |idx| {
                 let raw = view.raw_at(idx).trim();
                 if !raw.is_empty() {
-                    discriminator_buf.clear();
-                    for b in raw.bytes() {
-                        discriminator_buf.push(b.to_ascii_lowercase() as char);
-                    }
+                    fold_str_into(discriminator_buf, raw);
                     if let Some(rules) = self
                         .company_discriminator_index
                         .get(discriminator_buf.as_str())
@@ -1081,12 +1096,14 @@ impl SigmaEngine {
                         }
                     }
                 }
-            }
+            });
         }
     }
 
     /// Returns `(candidates, passed_logsource, passed_fields, passed_bloom, passed_branches, passed_cold_logsource)` for diagnostic analysis.
     #[doc(hidden)]
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn profile_candidate_funnel(
         &self,
         event: &HashMap<String, String>,
@@ -1222,6 +1239,7 @@ impl SigmaEngine {
     }
 
     #[doc(hidden)]
+    #[must_use]
     pub fn profile_surviving_rules(&self, event: &HashMap<String, String>) -> Vec<(u32, String)> {
         EVAL_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
@@ -1316,7 +1334,8 @@ impl SigmaEngine {
                         continue;
                     }
                 }
-                survivors.push((rule_idx as u32, self.rules[rule_idx].rule.title.clone()));
+                let rule_id_u32 = u32::try_from(rule_idx).unwrap_or(u32::MAX);
+                survivors.push((rule_id_u32, self.rules[rule_idx].rule.title.clone()));
             }
             survivors
         })
@@ -1332,7 +1351,13 @@ impl SigmaEngine {
     /// Returns [`EngineError::Compile`] if the rule's condition expression
     /// cannot be compiled into a valid AST.
     pub fn load_rule(&mut self, yaml: &str) -> Result<String, EngineError> {
-        let (rule, identifiers) = parse_rule(yaml)?;
+        if self.rules.len() >= self.limits.max_total_rules {
+            return Err(EngineError::RuleLimitExceeded {
+                count: self.rules.len() + 1,
+                max_rules: self.limits.max_total_rules,
+            });
+        }
+        let (rule, identifiers) = parse_rule_with_limits(yaml, self.limits.parse)?;
         let rule_id = rule.id.clone();
         self.add_compiled_rule(rule, identifiers)?;
         Ok(rule_id)
@@ -1352,7 +1377,7 @@ impl SigmaEngine {
         let mut successes = Vec::new();
         let mut errors = Vec::new();
 
-        for result in parse_rules(yaml) {
+        for result in parse_rules_with_limits(yaml, self.limits.parse) {
             match result {
                 Ok((rule, identifiers)) => {
                     let id = rule.id.clone();
@@ -1385,14 +1410,26 @@ impl SigmaEngine {
 
     // ─── Rule Compilation ───────────────────────────────────────────────
 
+    #[allow(clippy::too_many_lines)]
     fn add_compiled_rule(
         &mut self,
         rule: SigmaRule,
         mut identifiers: Vec<SearchIdentifier>,
     ) -> Result<(), EngineError> {
-        finalize_identifiers(&mut identifiers);
+        if self.rules.len() >= self.limits.max_total_rules {
+            return Err(EngineError::RuleLimitExceeded {
+                count: self.rules.len() + 1,
+                max_rules: self.limits.max_total_rules,
+            });
+        }
+        if identifiers.len() > self.limits.parse.max_identifiers {
+            return Err(EngineError::Parse(ParseError::IdentifierLimitExceeded {
+                count: identifiers.len(),
+                max_identifiers: self.limits.parse.max_identifiers,
+            }));
+        }
 
-        // Compile each condition expression into an AST
+        // Compile each condition expression into an AST before compiling regexes.
         let conditions: Vec<ConditionNode> = match &rule.detection.condition {
             ConditionExpr::Single(c) => {
                 vec![compile_condition(c, &identifiers)?]
@@ -1417,14 +1454,9 @@ impl SigmaEngine {
             })
         });
 
-        // Compile all |re patterns BEFORE mutating any engine state: an invalid
-        // pattern must reject the whole rule and leave the engine untouched
-        // (no orphan AC patterns, no rule_count change).
-        let regex_map = if has_regex {
-            collect_compiled_regexes(&identifiers)?
-        } else {
-            HashMap::new()
-        };
+        // Finalize identifiers and compile bounded regexes atomically BEFORE
+        // mutating any engine state.
+        let regex_map = finalize_identifiers(&mut identifiers, self.limits)?;
 
         // ── Field-presence mask & Binary discriminators ────────────
         let required_fields_mask = compute_required_fields_mask(&conditions, &identifiers);
@@ -1528,19 +1560,27 @@ impl SigmaEngine {
             .filter_map(|c| c.resolve_indices(&ident_index))
             .collect();
 
+        if identifiers.len() > crate::condition::MAX_RULE_IDENTIFIERS {
+            return Err(EngineError::Compile(
+                CompileError::IdentifierLimitExceeded {
+                    count: identifiers.len(),
+                    max_identifiers: crate::condition::MAX_RULE_IDENTIFIERS,
+                },
+            ));
+        }
+
         let condition = if resolved_conditions.len() == 1 {
             if let Some(ResolvedConditionNode::Identifier(idx)) = resolved_conditions.first() {
                 CompiledCondition::Single(*idx)
             } else {
-                CompiledCondition::Tape(DecisionTape::compile(&resolved_conditions[0]))
+                CompiledCondition::Tape(DecisionTape::compile(&resolved_conditions[0])?)
             }
         } else {
-            CompiledCondition::MultiTape(
-                resolved_conditions
-                    .iter()
-                    .map(DecisionTape::compile)
-                    .collect(),
-            )
+            let tapes = resolved_conditions
+                .iter()
+                .map(DecisionTape::compile)
+                .collect::<Result<Vec<_>, _>>()?;
+            CompiledCondition::MultiTape(tapes)
         };
 
         self.rules.push(CompiledRule {
@@ -1714,7 +1754,7 @@ impl SigmaEngine {
     pub fn evaluate_event_count(&self, event: &HashMap<String, String>) -> usize {
         EVAL_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            self.evaluate_event_inner(event, false, &mut scratch, &mut |_, _, _| {})
+            self.evaluate_event_inner(event, false, false, &mut scratch, &mut |_, _, _| {})
         })
     }
 
@@ -1736,10 +1776,44 @@ impl SigmaEngine {
         matches
     }
 
+    /// Evaluate an event while bypassing all Bloom filter pre-rejections.
+    ///
+    /// Intended strictly for differential correctness verification against the
+    /// normal Bloom-prefiltered evaluation path.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn evaluate_event_without_bloom<'a>(
+        &'a self,
+        event: &HashMap<String, String>,
+    ) -> Vec<RuleMatch<'a>> {
+        let mut matches = Vec::new();
+        EVAL_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            self.evaluate_event_inner(
+                event,
+                false,
+                true,
+                &mut scratch,
+                &mut |compiled, _id_results, _matched_conditions| {
+                    matches.push(RuleMatch {
+                        rule_id: &compiled.rule.id,
+                        rule_title: &compiled.rule.title,
+                        rule_level: compiled.rule.level,
+                        tags: &compiled.rule.tags,
+                        score: compiled.rule.level.to_score(),
+                    });
+                },
+            );
+        });
+        matches
+    }
+
     /// Evaluate a single event against all loaded rules, appending detections into an existing vector.
     ///
-    /// This avoids vector allocation when reused across a hot evaluation loop,
-    /// borrowing strings and metadata directly from the engine with zero allocations.
+    /// Borrow event results into a reusable vector without extra result allocations.
+    ///
+    /// Reuses thread-local scratch buffers so warmed worker threads avoid heap
+    /// allocations on events within the 48-field inline stack envelope.
     pub fn evaluate_event_into<'a>(
         &'a self,
         event: &HashMap<String, String>,
@@ -1749,6 +1823,7 @@ impl SigmaEngine {
             let mut scratch = cell.borrow_mut();
             self.evaluate_event_inner(
                 event,
+                false,
                 false,
                 &mut scratch,
                 &mut |compiled, _id_results, _matched_conditions| {
@@ -1768,11 +1843,12 @@ impl SigmaEngine {
     ///
     /// When `collect_details` is false, skips `matched_conditions` accumulation
     /// and never invokes `on_match`.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_lines)]
     fn evaluate_event_inner<'a>(
         &'a self,
         event: &HashMap<String, String>,
         collect_details: bool,
+        bypass_bloom: bool,
         scratch: &mut EvalScratch,
         on_match: &mut dyn FnMut(&'a CompiledRule, &[bool], &[usize]),
     ) -> usize {
@@ -1799,6 +1875,9 @@ impl SigmaEngine {
         // canonical names are present and aliases need to be added.
         let enriched = self.field_mapping.enrich_event_cow(event);
         let mut view = EventView::from_scratch_and_map(event_scratch, enriched.as_ref());
+        if bypass_bloom {
+            view.set_bypass_bloom(true);
+        }
         let event_fields_mask = view.present_fields_mask();
 
         // Resolve event logsource strings once; hash them for O(1) integer
@@ -1836,8 +1915,8 @@ impl SigmaEngine {
         );
 
         for rule_idx in candidate_mask.iter_set_bits() {
-            // ── Hot prefilter: 24-byte RuleHotData only ───────────────────────────────────
-            // 1000 entries × 24 bytes = 24 KB — fits in L1 cache.
+            // ── Hot prefilter: 64-byte cacheline-aligned RuleHotData ──────────────────
+            // 1,000 entries × 64 bytes = 64 KB — single cache line per rule, no splits.
             // The full CompiledRule (200-500+ bytes) is only dereferenced below
             // when a rule passes BOTH prefilters (typically < 1% of candidates).
             let hot = &self.hot_data[rule_idx];
@@ -1856,7 +1935,7 @@ impl SigmaEngine {
             }
 
             // Mandatory Needle Bloom Filter: 4-instruction bitwise subset rejection
-            if hot.bloom_field != 255 && !hot.mandatory_bloom.is_empty() {
+            if !bypass_bloom && hot.bloom_field != 255 && !hot.mandatory_bloom.is_empty() {
                 if (event_fields_mask & (1u64 << hot.bloom_field)) == 0 {
                     continue;
                 }
@@ -1913,7 +1992,7 @@ impl SigmaEngine {
             if collect_details {
                 match &compiled.condition {
                     CompiledCondition::Single(idx) => {
-                        let matched = if compiled.has_regex {
+                        let is_hit = if compiled.has_regex {
                             match_identifier_with_cache_on_view(
                                 &compiled.identifiers[*idx],
                                 &mut view,
@@ -1923,7 +2002,7 @@ impl SigmaEngine {
                             match_identifier_on_view(&compiled.identifiers[*idx], &mut view)
                         };
 
-                        if matched {
+                        if is_hit {
                             matches += 1;
                             EvalScratch::reset_vec_state(id_state, compiled.identifiers.len());
                             id_state[*idx] = 2;
@@ -2165,10 +2244,17 @@ fn condition_eval_cost(cond: &crate::types::FieldCondition) -> u32 {
         base_cost += 20;
     }
 
-    base_cost + (cond.values.len() as u32 * 5)
+    let val_count = u32::try_from(cond.values.len()).unwrap_or(u32::MAX);
+    base_cost + val_count.saturating_mul(5)
 }
 
-fn finalize_identifiers(identifiers: &mut [SearchIdentifier]) {
+#[allow(clippy::too_many_lines)]
+fn finalize_identifiers(
+    identifiers: &mut [SearchIdentifier],
+    limits: RuleLoadLimits,
+) -> Result<HashMap<String, regex::Regex>, EngineError> {
+    let mut regex_map: HashMap<String, regex::Regex> = HashMap::new();
+
     for ident in identifiers {
         for group in &mut ident.groups {
             for cond in &mut group.conditions {
@@ -2191,32 +2277,71 @@ fn finalize_identifiers(identifiers: &mut [SearchIdentifier]) {
                         crate::types::SigmaValue::Null => Some(String::new()),
                     })
                     .collect();
-                cond.values_match_cache = cond
-                    .values_folded
-                    .iter()
-                    .zip(cond.values.iter())
-                    .map(|(folded, val)| {
-                        if cond.modifiers.contains(&ValueModifier::Regex) {
-                            let mut vmc = ValueMatchCache::default();
-                            let pat = val.as_str_lossy();
-                            let full =
-                                crate::matcher::regex_pattern_with_flags(&pat, &cond.modifiers);
-                            if let Ok(re) = regex::Regex::new(&full) {
-                                vmc.regex = Some(re);
+                let is_regex = cond.modifiers.contains(&ValueModifier::Regex);
+                let has_transforms = cond.modifiers.iter().any(ValueModifier::is_transform);
+                let has_regex_flags = crate::matcher::has_regex_flag_modifiers(&cond.modifiers);
+
+                let mut cache_vec = Vec::with_capacity(cond.values.len());
+                for (folded, val) in cond.values_folded.iter().zip(cond.values.iter()) {
+                    if is_regex {
+                        let mut vmc = ValueMatchCache::default();
+                        let pattern = val.as_str_lossy();
+                        if !pattern.is_empty() {
+                            if pattern.len() > limits.max_regex_pattern_bytes {
+                                return Err(EngineError::RegexTooLarge {
+                                    pattern_bytes: pattern.len(),
+                                    max_bytes: limits.max_regex_pattern_bytes,
+                                });
                             }
-                            vmc
-                        } else if cond.modifiers.iter().any(ValueModifier::is_transform) {
-                            ValueMatchCache::default()
-                        } else {
+                            let full =
+                                crate::matcher::regex_pattern_with_flags(&pattern, &cond.modifiers);
+                            let key = if has_regex_flags {
+                                full.clone()
+                            } else {
+                                pattern.clone()
+                            };
+                            let compiled = if let Some(existing) = regex_map.get(&key) {
+                                existing.clone()
+                            } else {
+                                match regex::RegexBuilder::new(&full)
+                                    .size_limit(limits.max_regex_size_limit)
+                                    .build()
+                                {
+                                    Ok(re) => {
+                                        regex_map.insert(key, re.clone());
+                                        re
+                                    }
+                                    Err(regex::Error::CompiledTooBig(size)) => {
+                                        return Err(EngineError::RegexTooLarge {
+                                            pattern_bytes: size,
+                                            max_bytes: limits.max_regex_size_limit,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        return Err(EngineError::InvalidRegex {
+                                            pattern,
+                                            error: e.to_string(),
+                                        });
+                                    }
+                                }
+                            };
+                            vmc.regex = Some(compiled);
+                        }
+                        cache_vec.push(vmc);
+                    } else if has_transforms {
+                        cache_vec.push(ValueMatchCache::default());
+                    } else {
+                        cache_vec.push(
                             folded
                                 .as_deref()
                                 .map(crate::matcher::build_value_match_cache)
-                                .unwrap_or_default()
-                        }
-                    })
-                    .collect();
+                                .unwrap_or_default(),
+                        );
+                    }
+                }
+                cond.values_match_cache = cache_vec;
                 cond.require_all = cond.modifiers.contains(&ValueModifier::All);
-                cond.has_transforms = cond.modifiers.iter().any(ValueModifier::is_transform);
+                cond.has_transforms = has_transforms;
                 cond.needs_chars = !cond.has_transforms
                     && cond.values_match_cache.iter().any(|c| c.tokens.is_some());
 
@@ -2247,6 +2372,8 @@ fn finalize_identifiers(identifiers: &mut [SearchIdentifier]) {
             group.conditions.sort_by_key(condition_eval_cost);
         }
     }
+
+    Ok(regex_map)
 }
 
 /// Compute the 64-bit mask of canonical fields that are strictly required for this rule
@@ -2339,62 +2466,6 @@ fn compute_required_fields_mask(
     }
 
     rule_required_mask
-}
-
-/// Pre-compile all `|re` regex patterns from a set of identifiers into a
-/// lookup map. Called once per rule at load time; stored on `CompiledRule` so
-/// `evaluate_event` can do O(1) lookups instead of O(1) regex compilations.
-///
-/// # Errors
-///
-/// Returns [`EngineError::InvalidRegex`] if any `|re` pattern fails to
-/// compile. A pattern that cannot compile can never match, so accepting it
-/// would silently disable the detection — rejecting the rule at load time
-/// gives the operator a signal instead.
-fn collect_compiled_regexes(
-    identifiers: &[SearchIdentifier],
-) -> Result<HashMap<String, regex::Regex>, EngineError> {
-    let mut map = HashMap::new();
-    for ident in identifiers {
-        for group in &ident.groups {
-            for cond in &group.conditions {
-                if cond.modifiers.contains(&ValueModifier::Regex) {
-                    for val in &cond.values {
-                        let pattern = val.as_str_lossy();
-                        if pattern.is_empty() {
-                            continue;
-                        }
-                        // Compile with the case-insensitive default plus any
-                        // |m/|s flag sub-modifiers. Cache key strategy mirrors
-                        // the match-time lookup: raw pattern for plain |re
-                        // (keeps the hot lookup allocation-free), full flagged
-                        // pattern when sub-modifiers change the compilation.
-                        let full =
-                            crate::matcher::regex_pattern_with_flags(&pattern, &cond.modifiers);
-                        let key = if crate::matcher::has_regex_flag_modifiers(&cond.modifiers) {
-                            full.clone()
-                        } else {
-                            pattern.clone()
-                        };
-                        if let std::collections::hash_map::Entry::Vacant(entry) = map.entry(key) {
-                            match regex::Regex::new(&full) {
-                                Ok(re) => {
-                                    entry.insert(re);
-                                }
-                                Err(e) => {
-                                    return Err(EngineError::InvalidRegex {
-                                        pattern,
-                                        error: e.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(map)
 }
 
 #[cfg(test)]

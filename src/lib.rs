@@ -2,11 +2,10 @@
 //!
 //! Parse Sigma rules from YAML once, compile them into an optimised internal
 //! representation, then evaluate streams of security events against the full
-//! rule set at **311 000+ events/second × 1 000 synthetic rules on a single core**
-//! (Apple M4, release, microbenchmark suite). Against real `SigmaHQ`
-//! `process_creation` rules: **31,318–52,029 events/second on a single core**
-//! and **102,027 sustained events/second across 8 SMT threads** in the Titan Gauntlet
-//! (see `harness/` and `EMPIRICAL_PROOF.md`).
+//! rule set (see `PERFORMANCE.md` and `EMPIRICAL_PROOF.md` for measured baselines
+//! on synthetic microbenchmarks and real `SigmaHQ` rules — single-core `~95k EPS`
+//! on 1,000 synthetic rules, `~29k–38k EPS` single-core and `140,442 EPS` across
+//! 8 SMT threads over `1,109` common `SigmaHQ` `process_creation` rules).
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 //!
@@ -42,17 +41,17 @@
 //! |--------|------|
 //! | [`types`] | Core type system: `SigmaRule`, `SeverityLevel`, `ValueModifier`, … |
 //! | [`parser`] | YAML → `SigmaRule` with full validation |
-//! | [`condition`] | Condition expression → boolean AST |
+//! | [`condition`] | Condition expression → AST & `DecisionTape` bytecode |
 //! | [`matcher`] | Event field matching — all 19 Sigma modifiers |
 //! | [`fieldmap`] | Sigma field-name translation |
+//! | [`json`] | Optional nested JSON flattening (`json` feature) |
 //! | [`engine`] | Multi-rule evaluation, Inverted Dispatch Matrix, [`EvalScratch`] reuse |
 
 /// Dense bitset for candidate rule filtering and register-level set operations.
 pub mod bitset;
 #[doc(hidden)]
 pub mod bloom;
-/// Condition expression compiler: Sigma condition strings → boolean AST
-/// ([`condition::ConditionNode`]).
+/// Condition expression compiler: Sigma condition strings → AST & `DecisionTape` bytecode.
 pub mod condition;
 #[doc(hidden)]
 pub mod discriminator;
@@ -79,13 +78,25 @@ pub mod parser;
 pub mod types;
 
 // Re-export the primary public API
-pub use condition::{compile_condition, CompileError, ConditionNode};
-pub use engine::{EngineError, EvalScratch, SigmaEngine};
+pub use condition::{
+    compile_condition, CompileError, ConditionNode, MAX_CONDITION_BYTES, MAX_CONDITION_DEPTH,
+    MAX_CONDITION_TOKENS, MAX_DECISION_OPS, MAX_QUANTIFIER_LISTS, MAX_QUANTIFIER_LIST_LEN,
+    MAX_RULE_IDENTIFIERS,
+};
+pub use engine::{
+    EngineError, EvalScratch, RuleLoadLimits, SigmaEngine, MAX_REGEX_PATTERN_BYTES,
+    MAX_REGEX_SIZE_LIMIT, MAX_TOTAL_RULES,
+};
+pub use event_view::{MAX_SCRATCH_ENTRY_CAP, MAX_SCRATCH_POOL_RETAIN, STACK_VALUES_CAPACITY};
 pub use fieldmap::FieldMapping;
 #[cfg(feature = "json")]
-pub use json::{flatten_str, flatten_value, FlattenError, FlattenOptions};
+pub use json::{flatten_str, flatten_value, CollisionPolicy, FlattenError, FlattenOptions};
 pub use matcher::{match_field_condition, match_identifier};
-pub use parser::{parse_rule, parse_rules, ParseError};
+pub use parser::{
+    parse_rule, parse_rule_with_limits, parse_rules, parse_rules_with_limits, ParseError,
+    ParseLimits, MAX_CONDITIONS_PER_GROUP, MAX_GROUPS_PER_IDENTIFIER, MAX_RULE_YAML_BYTES,
+    MAX_VALUES_PER_CONDITION,
+};
 pub use types::{
     ConditionExpr, Detection, EvalResult, FieldCondition, FieldConditionGroup, LogSource,
     RuleMatch, RuleStatus, SearchIdentifier, SeverityLevel, SigmaRule, SigmaValue, ValueModifier,

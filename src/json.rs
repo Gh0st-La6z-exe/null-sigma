@@ -16,14 +16,16 @@
 //              + joined base    Hashes = elements joined with '\n' so that
 //                               `Field|contains` emulates "any element matches"
 //              (single-element arrays collapse to the base key only)
-//   collisions → first write wins, never overwrite (deterministic: serde_json
-//                maps iterate in sorted key order)
+//   collisions → StrictReject (default) fails loudly with PathCollision;
+//                FirstWriteWins deterministically preserves the first write
+//                without tripping field-cap limits on duplicate keys
 //   guards   → max_depth / max_fields return typed errors, never panic
 // =============================================================================
 
 use crate::engine::SigmaEngine;
 use crate::types::RuleMatch;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 /// Default maximum nesting depth accepted by [`flatten_value`].
 ///
@@ -38,11 +40,28 @@ pub const DEFAULT_MAX_DEPTH: usize = 64;
 /// tens of fields; 10 000 is far above any legitimate schema.
 pub const DEFAULT_MAX_FIELDS: usize = 10_000;
 
+/// Policy governing dotted-path collisions during JSON flattening.
+///
+/// Flattening can produce the same dotted key from two distinct JSON paths
+/// (for example, a literal `"a.b"` key alongside a nested `{"a": {"b": ...}}`,
+/// or a literal `"a.0"` key alongside an array `"a": [...]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CollisionPolicy {
+    /// Reject ambiguous path collisions with [`FlattenError::PathCollision`].
+    /// Default security policy: prevents an attacker from smuggled duplicate
+    /// fields shadowing a detection-critical field.
+    #[default]
+    StrictReject,
+    /// Deterministically keep the first-written value (matching `serde_json`'s
+    /// sorted map iteration order).
+    FirstWriteWins,
+}
+
 /// Error produced by the JSON flattening layer.
 ///
 /// Fail-loud policy: an event we cannot represent faithfully is rejected
-/// with a typed error rather than silently truncated — a partially flattened
-/// event could silently miss detections.
+/// with a typed error rather than silently truncated or overwritten — a
+/// partially flattened or shadowed event could silently miss detections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlattenError {
     /// The input string is not valid JSON.
@@ -55,10 +74,16 @@ pub enum FlattenError {
         /// The configured limit that was exceeded.
         max_depth: usize,
     },
-    /// Flattening produced more than [`FlattenOptions::max_fields`] fields.
+    /// Flattening produced more than [`FlattenOptions::max_fields`] unique fields.
     FieldsExceeded {
         /// The configured limit that was exceeded.
         max_fields: usize,
+    },
+    /// Two distinct JSON paths resolved to the same flattened dotted field name
+    /// while [`CollisionPolicy::StrictReject`] was active.
+    PathCollision {
+        /// The collided dotted field path.
+        path: String,
     },
 }
 
@@ -75,6 +100,9 @@ impl std::fmt::Display for FlattenError {
             FlattenError::FieldsExceeded { max_fields } => {
                 write!(f, "JSON flattening exceeds maximum of {max_fields} fields")
             }
+            FlattenError::PathCollision { path } => {
+                write!(f, "JSON flattening path collision on field '{path}'")
+            }
         }
     }
 }
@@ -83,23 +111,44 @@ impl std::error::Error for FlattenError {}
 
 /// Configuration for the flattening guards.
 ///
-/// The defaults ([`DEFAULT_MAX_DEPTH`], [`DEFAULT_MAX_FIELDS`]) are safe for
-/// any real telemetry source; tighten them at trust boundaries that ingest
-/// fully untrusted documents.
+/// The defaults ([`DEFAULT_MAX_DEPTH`], [`DEFAULT_MAX_FIELDS`],
+/// [`CollisionPolicy::StrictReject`]) reject nesting bombs, field amplification,
+/// and ambiguous dotted-path collisions at the security ingestion boundary.
 #[derive(Debug, Clone, Copy)]
 pub struct FlattenOptions {
     /// Maximum nesting depth (objects + arrays) before rejection.
     pub max_depth: usize,
-    /// Maximum number of flattened output fields before rejection.
+    /// Maximum number of unique flattened output fields before rejection.
     pub max_fields: usize,
+    /// Policy governing dotted-path collisions.
+    pub collision_policy: CollisionPolicy,
+}
+
+impl FlattenOptions {
+    /// Strict security-ingestion options (rejects collisions with [`FlattenError::PathCollision`]).
+    #[must_use]
+    pub const fn strict() -> Self {
+        Self {
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_fields: DEFAULT_MAX_FIELDS,
+            collision_policy: CollisionPolicy::StrictReject,
+        }
+    }
+
+    /// Permissive options preserving legacy deterministic first-write-wins behavior on collisions.
+    #[must_use]
+    pub const fn permissive() -> Self {
+        Self {
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_fields: DEFAULT_MAX_FIELDS,
+            collision_policy: CollisionPolicy::FirstWriteWins,
+        }
+    }
 }
 
 impl Default for FlattenOptions {
     fn default() -> Self {
-        FlattenOptions {
-            max_depth: DEFAULT_MAX_DEPTH,
-            max_fields: DEFAULT_MAX_FIELDS,
-        }
+        Self::strict()
     }
 }
 
@@ -117,7 +166,7 @@ pub fn flatten_value(value: &serde_json::Value) -> Result<HashMap<String, String
     flatten_value_with(value, FlattenOptions::default())
 }
 
-/// Thread-local scratch buffers for zero-allocation JSON flattening and evaluation.
+/// Thread-local scratch buffers reused across JSON flattening and evaluation calls.
 #[derive(Debug, Default)]
 pub struct JsonScratch {
     /// Reusable map for flattened fields
@@ -191,24 +240,28 @@ pub fn flatten_str_with(
     flatten_value_with(&value, options)
 }
 
-/// Insert a flattened field, enforcing the collision and field-count policies.
+/// Insert a flattened field, enforcing the collision and unique field-count policies.
 ///
-/// Collision policy: FIRST WRITE WINS. A literal `"a.b"` key and a nested
-/// `a` → `b` path can both produce the path `a.b`; overwriting would make the
-/// result depend on iteration order of the two sources. `serde_json` maps
-/// iterate in sorted key order, so first-write-wins is fully deterministic.
+/// Checks for an existing path first so duplicate paths at exact capacity
+/// never trigger [`FlattenError::FieldsExceeded`], and enforces `options.collision_policy`.
 fn insert_field(
     out: &mut HashMap<String, String>,
     path: String,
     value: String,
     options: FlattenOptions,
 ) -> Result<(), FlattenError> {
+    if out.contains_key(&path) {
+        return match options.collision_policy {
+            CollisionPolicy::StrictReject => Err(FlattenError::PathCollision { path }),
+            CollisionPolicy::FirstWriteWins => Ok(()),
+        };
+    }
     if out.len() >= options.max_fields {
         return Err(FlattenError::FieldsExceeded {
             max_fields: options.max_fields,
         });
     }
-    out.entry(path).or_insert(value);
+    out.insert(path, value);
     Ok(())
 }
 
@@ -275,7 +328,6 @@ fn flatten_into_buf(
                 // Indexed keys for exact per-element access…
                 for (i, item) in items.iter().enumerate() {
                     path_buf.push('.');
-                    use std::fmt::Write;
                     let _ = write!(path_buf, "{i}");
                     flatten_into_buf(path_buf, item, out, depth + 1, options)?;
                     path_buf.truncate(base_len);
@@ -304,7 +356,12 @@ fn flatten_into_buf(
     Ok(())
 }
 
-/// Helper to parse and flatten JSON using thread-local scratch buffers to eliminate heap allocations.
+/// Helper to parse and flatten JSON while reusing thread-local scratch maps/buffers.
+///
+/// # Errors
+///
+/// Returns [`FlattenError`] if `json` is invalid JSON, not a top-level object,
+/// or violates [`FlattenOptions`] depth, field-count, or collision limits.
 pub fn with_flattened_str<R>(
     json: &str,
     options: FlattenOptions,
@@ -366,7 +423,7 @@ impl SigmaEngine {
         })
     }
 
-    /// Parse JSON and count matching rules without building [`RuleMatch`] payloads or allocating maps.
+    /// Parse JSON and count matching rules reusing thread-local scratch maps without building [`RuleMatch`] payloads.
     ///
     /// Same semantics as [`Self::evaluate_json`], but skips result metadata
     /// allocation — use for throughput-sensitive JSONL ingestion paths.
@@ -381,7 +438,7 @@ impl SigmaEngine {
         })
     }
 
-    /// Parse JSON and evaluate into a reusable matches buffer without map allocations.
+    /// Parse JSON and evaluate into a reusable matches buffer using thread-local scratch maps.
     ///
     /// # Errors
     ///

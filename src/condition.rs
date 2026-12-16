@@ -1,7 +1,9 @@
 // =============================================================================
 // Sigma Rule Engine — Condition Compiler
 // =============================================================================
-// Compiles Sigma condition expressions into an evaluable boolean AST.
+// Compiles Sigma condition expressions into an AST ([`ConditionNode`]) and
+// lowers it into a contiguous flat register bytecode tape (`DecisionTape`) for
+// iterative hot-path evaluation.
 //
 // The Sigma condition language supports:
 //   - Identifier references: `selection`, `filter`
@@ -13,9 +15,8 @@
 //
 // COMPILATION PIPELINE:
 //   1. Tokenize: condition string → Vec<Token>
-//   2. Parse: tokens → ConditionNode (recursive descent parser)
-//   3. The ConditionNode tree is then evaluated against identifier results
-//      by the matcher at runtime.
+//   2. Parse: tokens → ConditionNode (recursive descent + balanced AST folding)
+//   3. Compile: ConditionNode → DecisionTape (checked `u16` bytecode ops)
 //
 // This is a classic expression parser: Pratt parser / recursive descent with
 // operator precedence. NOT has highest precedence, then AND, then OR.
@@ -298,6 +299,7 @@ impl DecisionTape {
     /// Identifiers are evaluated lazily via `eval_ident` only when reached.
     /// Returns `true` if condition evaluates to true, `false` otherwise.
     #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn evaluate<F>(&self, mut eval_ident: F) -> bool
     where
         F: FnMut(usize) -> bool,
@@ -308,10 +310,10 @@ impl DecisionTape {
         while pc < ops.len() {
             match ops[pc] {
                 DecisionOp::JumpIfFalse { ident_idx, target } => {
-                    if !eval_ident(ident_idx as usize) {
-                        pc = target as usize;
-                    } else {
+                    if eval_ident(ident_idx as usize) {
                         pc += 1;
+                    } else {
+                        pc = target as usize;
                     }
                 }
                 DecisionOp::Quantifier {
@@ -319,15 +321,15 @@ impl DecisionTape {
                     min_matches,
                     target,
                 } => {
-                    if !Self::eval_quantifier(
+                    if Self::eval_quantifier(
                         &self.quantifier_lists,
                         list_idx,
                         min_matches,
                         &mut eval_ident,
                     ) {
-                        pc = target as usize;
-                    } else {
                         pc += 1;
+                    } else {
+                        pc = target as usize;
                     }
                 }
                 DecisionOp::Jump(target) => {
@@ -341,6 +343,7 @@ impl DecisionTape {
     }
 
     #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn eval_quantifier<F>(
         quantifier_lists: &[Box<[u16]>],
         list_idx: u16,
@@ -350,29 +353,30 @@ impl DecisionTape {
     where
         F: FnMut(usize) -> bool,
     {
-        let list = &quantifier_lists[list_idx as usize];
+        let list = &quantifier_lists[usize::from(list_idx)];
         if min_matches == 0 {
             if list.is_empty() {
                 return false;
             }
-            for &id in list.iter() {
-                if !eval_ident(id as usize) {
+            for &id in list {
+                if !eval_ident(usize::from(id)) {
                     return false;
                 }
             }
             true
         } else {
-            let mut hits = 0u16;
+            let mut hits = 0usize;
+            let needed = usize::from(min_matches);
             let total = list.len();
             for (i, &id) in list.iter().enumerate() {
-                if eval_ident(id as usize) {
+                if eval_ident(usize::from(id)) {
                     hits += 1;
-                    if hits >= min_matches {
+                    if hits >= needed {
                         return true;
                     }
                 }
-                let remaining = (total - 1 - i) as u16;
-                if hits + remaining < min_matches {
+                let remaining = total - 1 - i;
+                if hits + remaining < needed {
                     return false;
                 }
             }
@@ -381,27 +385,31 @@ impl DecisionTape {
     }
 
     /// Compile a resolved condition AST into a flat decision tape.
-    #[must_use]
-    pub(crate) fn compile(node: &ResolvedConditionNode) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CompileError`] if instruction counts, identifier indices,
+    /// jump targets, or quantifier entries exceed checked `u16` or policy limits.
+    pub(crate) fn compile(node: &ResolvedConditionNode) -> Result<Self, CompileError> {
         let mut builder = TapeBuilder::new();
-        let (truelist, falselist) = builder.compile_node(node);
+        let (truelist, falselist) = builder.compile_node(node)?;
 
-        let ret_true = builder.emit(DecisionOp::Return(true));
+        let ret_true = builder.emit(DecisionOp::Return(true))?;
         for jmp in truelist {
-            builder.patch(jmp, ret_true);
+            builder.patch(jmp, ret_true)?;
         }
 
-        let ret_false = builder.emit(DecisionOp::Return(false));
+        let ret_false = builder.emit(DecisionOp::Return(false))?;
         for jmp in falselist {
-            builder.patch(jmp, ret_false);
+            builder.patch(jmp, ret_false)?;
         }
 
-        builder.optimize();
+        builder.optimize()?;
 
-        Self {
+        Ok(Self {
             ops: builder.ops.into_boxed_slice(),
             quantifier_lists: builder.quantifier_lists.into_boxed_slice(),
-        }
+        })
     }
 }
 
@@ -418,73 +426,156 @@ impl TapeBuilder {
         }
     }
 
-    fn emit(&mut self, op: DecisionOp) -> usize {
+    fn emit(&mut self, op: DecisionOp) -> Result<usize, CompileError> {
+        if self.ops.len() >= MAX_DECISION_OPS {
+            return Err(CompileError::DecisionTapeCapacityExceeded {
+                ops: self.ops.len() + 1,
+                max_ops: MAX_DECISION_OPS,
+            });
+        }
         let idx = self.ops.len();
+        if u16::try_from(idx).is_err() {
+            return Err(CompileError::DecisionTapeCapacityExceeded {
+                ops: idx + 1,
+                max_ops: MAX_DECISION_OPS,
+            });
+        }
         self.ops.push(op);
-        idx
+        Ok(idx)
     }
 
-    fn patch(&mut self, op_idx: usize, target_idx: usize) {
-        let target = target_idx as u16;
+    fn checked_target(target_idx: usize) -> Result<u16, CompileError> {
+        u16::try_from(target_idx).map_err(|_| CompileError::DecisionTapeCapacityExceeded {
+            ops: target_idx,
+            max_ops: MAX_DECISION_OPS,
+        })
+    }
+
+    fn patch(&mut self, op_idx: usize, target_idx: usize) -> Result<(), CompileError> {
+        let target = Self::checked_target(target_idx)?;
         match &mut self.ops[op_idx] {
             DecisionOp::JumpIfFalse { target: t, .. }
             | DecisionOp::Quantifier { target: t, .. }
             | DecisionOp::Jump(t) => *t = target,
-            DecisionOp::Return(_) => panic!("Cannot patch return instruction"),
+            DecisionOp::Return(_) => {
+                return Err(CompileError::DecisionTapeCapacityExceeded {
+                    ops: op_idx,
+                    max_ops: MAX_DECISION_OPS,
+                });
+            }
         }
+        Ok(())
     }
 
-    fn compile_node(&mut self, node: &ResolvedConditionNode) -> (Vec<usize>, Vec<usize>) {
+    fn compile_node(
+        &mut self,
+        node: &ResolvedConditionNode,
+    ) -> Result<(Vec<usize>, Vec<usize>), CompileError> {
         match node {
             ResolvedConditionNode::Identifier(idx) => {
+                if *idx >= MAX_RULE_IDENTIFIERS {
+                    return Err(CompileError::IdentifierLimitExceeded {
+                        count: *idx + 1,
+                        max_identifiers: MAX_RULE_IDENTIFIERS,
+                    });
+                }
+                let ident_idx =
+                    u16::try_from(*idx).map_err(|_| CompileError::IdentifierLimitExceeded {
+                        count: *idx + 1,
+                        max_identifiers: MAX_RULE_IDENTIFIERS,
+                    })?;
                 let op = self.emit(DecisionOp::JumpIfFalse {
-                    ident_idx: *idx as u16,
+                    ident_idx,
                     target: 0,
-                });
-                let jmp = self.emit(DecisionOp::Jump(0));
-                (vec![jmp], vec![op])
+                })?;
+                let jmp = self.emit(DecisionOp::Jump(0))?;
+                Ok((vec![jmp], vec![op]))
             }
             ResolvedConditionNode::Not(inner) => {
-                let (inner_t, inner_f) = self.compile_node(inner);
+                let (inner_t, inner_f) = self.compile_node(inner)?;
                 // Swapping truelist and falselist implements boolean NOT
-                (inner_f, inner_t)
+                Ok((inner_f, inner_t))
             }
             ResolvedConditionNode::And(left, right) => {
-                let (left_t, mut left_f) = self.compile_node(left);
+                let (left_t, mut left_f) = self.compile_node(left)?;
                 let right_start = self.ops.len();
                 for jmp in left_t {
-                    self.patch(jmp, right_start);
+                    self.patch(jmp, right_start)?;
                 }
-                let (right_t, right_f) = self.compile_node(right);
+                let (right_t, right_f) = self.compile_node(right)?;
                 left_f.extend(right_f);
-                (right_t, left_f)
+                Ok((right_t, left_f))
             }
             ResolvedConditionNode::Or(left, right) => {
-                let (mut left_t, left_f) = self.compile_node(left);
+                let (mut left_t, left_f) = self.compile_node(left)?;
                 let right_start = self.ops.len();
                 for jmp in left_f {
-                    self.patch(jmp, right_start);
+                    self.patch(jmp, right_start)?;
                 }
-                let (right_t, right_f) = self.compile_node(right);
+                let (right_t, right_f) = self.compile_node(right)?;
                 left_t.extend(right_t);
-                (left_t, right_f)
+                Ok((left_t, right_f))
             }
             ResolvedConditionNode::OneOf { count, identifiers } => {
-                let list: Box<[u16]> = identifiers.iter().map(|&id| id as u16).collect();
-                self.quantifier_lists.push(list);
-                let list_idx = (self.quantifier_lists.len() - 1) as u16;
+                if self.quantifier_lists.len() >= MAX_QUANTIFIER_LISTS {
+                    return Err(CompileError::QuantifierLimitExceeded {
+                        count: self.quantifier_lists.len() + 1,
+                        max: MAX_QUANTIFIER_LISTS,
+                    });
+                }
+                if identifiers.len() > MAX_QUANTIFIER_LIST_LEN {
+                    return Err(CompileError::QuantifierLimitExceeded {
+                        count: identifiers.len(),
+                        max: MAX_QUANTIFIER_LIST_LEN,
+                    });
+                }
+                if *count > MAX_QUANTIFIER_LIST_LEN {
+                    return Err(CompileError::QuantifierLimitExceeded {
+                        count: *count,
+                        max: MAX_QUANTIFIER_LIST_LEN,
+                    });
+                }
+                let min_matches =
+                    u16::try_from(*count).map_err(|_| CompileError::QuantifierLimitExceeded {
+                        count: *count,
+                        max: MAX_QUANTIFIER_LIST_LEN,
+                    })?;
+
+                let mut list = Vec::with_capacity(identifiers.len());
+                for &id in identifiers {
+                    if id >= MAX_RULE_IDENTIFIERS {
+                        return Err(CompileError::IdentifierLimitExceeded {
+                            count: id + 1,
+                            max_identifiers: MAX_RULE_IDENTIFIERS,
+                        });
+                    }
+                    let id_u16 =
+                        u16::try_from(id).map_err(|_| CompileError::IdentifierLimitExceeded {
+                            count: id + 1,
+                            max_identifiers: MAX_RULE_IDENTIFIERS,
+                        })?;
+                    list.push(id_u16);
+                }
+
+                self.quantifier_lists.push(list.into_boxed_slice());
+                let list_idx = u16::try_from(self.quantifier_lists.len() - 1).map_err(|_| {
+                    CompileError::QuantifierLimitExceeded {
+                        count: self.quantifier_lists.len(),
+                        max: MAX_QUANTIFIER_LISTS,
+                    }
+                })?;
                 let op = self.emit(DecisionOp::Quantifier {
                     list_idx,
-                    min_matches: *count as u16,
+                    min_matches,
                     target: 0,
-                });
-                let jmp = self.emit(DecisionOp::Jump(0));
-                (vec![jmp], vec![op])
+                })?;
+                let jmp = self.emit(DecisionOp::Jump(0))?;
+                Ok((vec![jmp], vec![op]))
             }
         }
     }
 
-    fn optimize(&mut self) {
+    fn optimize(&mut self) -> Result<(), CompileError> {
         // Jump threading: eliminate jumps to jumps and jumps to returns
         let n = self.ops.len();
         for i in 0..n {
@@ -495,18 +586,18 @@ impl TapeBuilder {
                 DecisionOp::Return(_) => continue,
             };
 
-            let mut dest = initial_target as usize;
+            let mut dest = usize::from(initial_target);
             let mut visited = 0;
             while dest < n && visited < n {
                 if let DecisionOp::Jump(next_dest) = self.ops[dest] {
-                    dest = next_dest as usize;
+                    dest = usize::from(next_dest);
                     visited += 1;
                 } else {
                     break;
                 }
             }
 
-            let new_target = dest as u16;
+            let new_target = Self::checked_target(dest)?;
             match &mut self.ops[i] {
                 DecisionOp::JumpIfFalse { target, .. }
                 | DecisionOp::Quantifier { target, .. }
@@ -514,6 +605,7 @@ impl TapeBuilder {
                 DecisionOp::Return(_) => {}
             }
         }
+        Ok(())
     }
 }
 
@@ -633,6 +725,35 @@ fn tokenize(input: &str) -> Vec<Token> {
 
 /// Maximum nesting depth for condition expressions before rejection.
 pub const MAX_CONDITION_DEPTH: usize = 128;
+/// Maximum raw byte length of a single condition expression.
+pub const MAX_CONDITION_BYTES: usize = 65_536;
+/// Maximum token count permitted in a single condition expression.
+pub const MAX_CONDITION_TOKENS: usize = 16_384;
+/// Maximum instruction count in a compiled `DecisionTape`.
+pub const MAX_DECISION_OPS: usize = 4_096;
+/// Maximum distinct identifiers allowed in a single rule condition/tape.
+pub const MAX_RULE_IDENTIFIERS: usize = 4_096;
+/// Maximum quantifier clauses (`N of ...`) per rule condition.
+pub const MAX_QUANTIFIER_LISTS: usize = 1_024;
+/// Maximum identifier entries in a single quantifier list.
+pub const MAX_QUANTIFIER_LIST_LEN: usize = 4_096;
+
+/// Fold associative terms into a balanced binary tree preserving left-to-right order.
+/// Keeps AST depth `O(log N)` on wide flat chains so drop/compile cannot overflow the stack.
+fn fold_balanced(
+    mut terms: Vec<ConditionNode>,
+    combine: fn(Box<ConditionNode>, Box<ConditionNode>) -> ConditionNode,
+) -> ConditionNode {
+    debug_assert!(!terms.is_empty());
+    if terms.len() == 1 {
+        return terms.pop().expect("len == 1");
+    }
+    let mid = terms.len() / 2;
+    let right = terms.split_off(mid);
+    let left_node = fold_balanced(terms, combine);
+    let right_node = fold_balanced(right, combine);
+    combine(Box::new(left_node), Box::new(right_node))
+}
 
 /// Parser state for recursive descent parsing.
 struct Parser {
@@ -684,29 +805,31 @@ impl Parser {
     /// OR expression — lowest precedence.
     /// `expr := and_expr ('or' and_expr)*`
     fn parse_or(&mut self) -> Result<ConditionNode, CompileError> {
-        let mut left = self.parse_and()?;
-
+        let first = self.parse_and()?;
+        if *self.peek() != Token::Or {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
         while *self.peek() == Token::Or {
             self.advance(); // consume 'or'
-            let right = self.parse_and()?;
-            left = ConditionNode::Or(Box::new(left), Box::new(right));
+            terms.push(self.parse_and()?);
         }
-
-        Ok(left)
+        Ok(fold_balanced(terms, ConditionNode::Or))
     }
 
     /// AND expression — middle precedence.
     /// `and_expr := not_expr ('and' not_expr)*`
     fn parse_and(&mut self) -> Result<ConditionNode, CompileError> {
-        let mut left = self.parse_not()?;
-
+        let first = self.parse_not()?;
+        if *self.peek() != Token::And {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
         while *self.peek() == Token::And {
             self.advance(); // consume 'and'
-            let right = self.parse_not()?;
-            left = ConditionNode::And(Box::new(left), Box::new(right));
+            terms.push(self.parse_not()?);
         }
-
-        Ok(left)
+        Ok(fold_balanced(terms, ConditionNode::And))
     }
 
     /// NOT expression — higher precedence than AND/OR.
@@ -752,6 +875,21 @@ impl Parser {
             Token::Number(n) => {
                 self.advance(); // consume number
                 if *self.peek() == Token::Of {
+                    // `ConditionNode::OneOf` reserves `count == 0` as the sentinel
+                    // for `all of ...`; `0 of ...` is invalid in Sigma and must
+                    // never silently compile into `all of ...`.
+                    if n == 0 {
+                        return Err(CompileError::UnexpectedToken {
+                            expected: "positive integer >= 1 before 'of'".to_string(),
+                            got: "Number(0)".to_string(),
+                        });
+                    }
+                    if n > MAX_QUANTIFIER_LIST_LEN {
+                        return Err(CompileError::QuantifierLimitExceeded {
+                            count: n,
+                            max: MAX_QUANTIFIER_LIST_LEN,
+                        });
+                    }
                     self.advance(); // consume 'of'
                     let identifiers = self.parse_of_target()?;
                     Ok(ConditionNode::OneOf {
@@ -911,6 +1049,41 @@ pub enum CompileError {
         /// The maximum allowed nesting depth.
         max_depth: usize,
     },
+    /// The condition expression string exceeded [`MAX_CONDITION_BYTES`].
+    ConditionTooLarge {
+        /// Actual byte length.
+        bytes: usize,
+        /// Maximum allowed byte length.
+        max_bytes: usize,
+    },
+    /// The tokenized condition exceeded [`MAX_CONDITION_TOKENS`].
+    ConditionTokensExceeded {
+        /// Actual token count.
+        tokens: usize,
+        /// Maximum allowed tokens.
+        max_tokens: usize,
+    },
+    /// The compiled bytecode tape exceeded [`MAX_DECISION_OPS`] or `u16` addressing limits.
+    DecisionTapeCapacityExceeded {
+        /// Operations or target index attempted.
+        ops: usize,
+        /// Maximum allowed operations.
+        max_ops: usize,
+    },
+    /// Number of search identifiers exceeded [`MAX_RULE_IDENTIFIERS`].
+    IdentifierLimitExceeded {
+        /// Identifier count or index attempted.
+        count: usize,
+        /// Maximum allowed identifiers.
+        max_identifiers: usize,
+    },
+    /// Quantifier target list or clause count exceeded configured limits.
+    QuantifierLimitExceeded {
+        /// Count attempted.
+        count: usize,
+        /// Maximum allowed count.
+        max: usize,
+    },
 }
 
 impl std::fmt::Display for CompileError {
@@ -925,6 +1098,39 @@ impl std::fmt::Display for CompileError {
             }
             CompileError::ConditionDepthExceeded { max_depth } => {
                 write!(f, "Condition nesting exceeds maximum depth of {max_depth}")
+            }
+            CompileError::ConditionTooLarge { bytes, max_bytes } => {
+                write!(
+                    f,
+                    "Condition size {bytes} bytes exceeds maximum of {max_bytes} bytes"
+                )
+            }
+            CompileError::ConditionTokensExceeded { tokens, max_tokens } => {
+                write!(
+                    f,
+                    "Condition token count {tokens} exceeds maximum of {max_tokens}"
+                )
+            }
+            CompileError::DecisionTapeCapacityExceeded { ops, max_ops } => {
+                write!(
+                    f,
+                    "Condition decision tape {ops} ops exceeds maximum of {max_ops}"
+                )
+            }
+            CompileError::IdentifierLimitExceeded {
+                count,
+                max_identifiers,
+            } => {
+                write!(
+                    f,
+                    "Rule identifier count/index {count} exceeds maximum of {max_identifiers}"
+                )
+            }
+            CompileError::QuantifierLimitExceeded { count, max } => {
+                write!(
+                    f,
+                    "Condition quantifier limit exceeded: {count} > maximum {max}"
+                )
             }
         }
     }
@@ -952,12 +1158,30 @@ pub fn compile_condition(
     condition: &str,
     identifiers: &[SearchIdentifier],
 ) -> Result<ConditionNode, CompileError> {
+    if identifiers.len() > MAX_RULE_IDENTIFIERS {
+        return Err(CompileError::IdentifierLimitExceeded {
+            count: identifiers.len(),
+            max_identifiers: MAX_RULE_IDENTIFIERS,
+        });
+    }
     let condition = condition.trim();
     if condition.is_empty() {
         return Err(CompileError::EmptyCondition);
     }
+    if condition.len() > MAX_CONDITION_BYTES {
+        return Err(CompileError::ConditionTooLarge {
+            bytes: condition.len(),
+            max_bytes: MAX_CONDITION_BYTES,
+        });
+    }
 
     let tokens = tokenize(condition);
+    if tokens.len() > MAX_CONDITION_TOKENS {
+        return Err(CompileError::ConditionTokensExceeded {
+            tokens: tokens.len(),
+            max_tokens: MAX_CONDITION_TOKENS,
+        });
+    }
     let known_names: Vec<String> = identifiers.iter().map(|id| id.name.clone()).collect();
     let mut parser = Parser::new(tokens, known_names);
     let node = parser.parse_expr()?;
@@ -977,7 +1201,7 @@ mod tests {
     #[test]
     fn test_decision_tape_single_identifier() {
         let node = ResolvedConditionNode::Identifier(0);
-        let tape = DecisionTape::compile(&node);
+        let tape = DecisionTape::compile(&node).unwrap();
 
         assert!(tape.evaluate(|idx| idx == 0));
         assert!(!tape.evaluate(|_| false));
@@ -989,7 +1213,7 @@ mod tests {
             Box::new(ResolvedConditionNode::Identifier(0)),
             Box::new(ResolvedConditionNode::Identifier(1)),
         );
-        let tape = DecisionTape::compile(&node);
+        let tape = DecisionTape::compile(&node).unwrap();
 
         // Truth table for A and B:
         for a in [false, true] {
@@ -1007,7 +1231,7 @@ mod tests {
             Box::new(ResolvedConditionNode::Identifier(0)),
             Box::new(ResolvedConditionNode::Identifier(1)),
         );
-        let tape = DecisionTape::compile(&node);
+        let tape = DecisionTape::compile(&node).unwrap();
 
         // Truth table for A or B:
         for a in [false, true] {
@@ -1022,7 +1246,7 @@ mod tests {
     #[test]
     fn test_decision_tape_not() {
         let node = ResolvedConditionNode::Not(Box::new(ResolvedConditionNode::Identifier(0)));
-        let tape = DecisionTape::compile(&node);
+        let tape = DecisionTape::compile(&node).unwrap();
 
         assert!(!tape.evaluate(|idx| idx == 0));
         assert!(tape.evaluate(|_| false));
@@ -1037,7 +1261,7 @@ mod tests {
                 ResolvedConditionNode::Identifier(1),
             ))),
         );
-        let tape = DecisionTape::compile(&node);
+        let tape = DecisionTape::compile(&node).unwrap();
 
         for a in [false, true] {
             for b in [false, true] {
@@ -1060,7 +1284,7 @@ mod tests {
                 ResolvedConditionNode::Identifier(2),
             ))),
         );
-        let tape = DecisionTape::compile(&node);
+        let tape = DecisionTape::compile(&node).unwrap();
 
         for a in [false, true] {
             for b in [false, true] {
@@ -1085,7 +1309,7 @@ mod tests {
             count: 1,
             identifiers: vec![0, 1, 2],
         };
-        let tape_one = DecisionTape::compile(&one_of);
+        let tape_one = DecisionTape::compile(&one_of).unwrap();
 
         assert!(!tape_one.evaluate(|_| false));
         assert!(tape_one.evaluate(|idx| idx == 1));
@@ -1096,7 +1320,7 @@ mod tests {
             count: 0,
             identifiers: vec![0, 1, 2],
         };
-        let tape_all = DecisionTape::compile(&all_of);
+        let tape_all = DecisionTape::compile(&all_of).unwrap();
 
         assert!(!tape_all.evaluate(|idx| idx == 0 || idx == 1));
         assert!(tape_all.evaluate(|idx| idx < 3));
@@ -1106,7 +1330,7 @@ mod tests {
             count: 2,
             identifiers: vec![0, 1, 2],
         };
-        let tape_two = DecisionTape::compile(&two_of);
+        let tape_two = DecisionTape::compile(&two_of).unwrap();
 
         assert!(!tape_two.evaluate(|idx| idx == 0));
         assert!(tape_two.evaluate(|idx| idx == 0 || idx == 2));
@@ -1119,7 +1343,7 @@ mod tests {
             Box::new(ResolvedConditionNode::Identifier(0)),
             Box::new(ResolvedConditionNode::Identifier(1)),
         );
-        let tape = DecisionTape::compile(&node);
+        let tape = DecisionTape::compile(&node).unwrap();
 
         let mut b_evaluated = false;
         let res = tape.evaluate(|idx| {
@@ -1138,7 +1362,7 @@ mod tests {
             Box::new(ResolvedConditionNode::Identifier(0)),
             Box::new(ResolvedConditionNode::Identifier(1)),
         );
-        let tape_or = DecisionTape::compile(&node_or);
+        let tape_or = DecisionTape::compile(&node_or).unwrap();
 
         let mut b_or_evaluated = false;
         let res_or = tape_or.evaluate(|idx| {
@@ -1172,7 +1396,7 @@ mod tests {
                 ))),
             )),
         );
-        let tape = DecisionTape::compile(&node);
+        let tape = DecisionTape::compile(&node).unwrap();
 
         for a in [false, true] {
             for b in [false, true] {
@@ -1213,6 +1437,132 @@ mod tests {
             CompileError::ConditionDepthExceeded {
                 max_depth: MAX_CONDITION_DEPTH
             }
+        );
+    }
+
+    fn build_balanced_or(
+        leaf: &dyn Fn(usize) -> ResolvedConditionNode,
+        start: usize,
+        end: usize,
+    ) -> ResolvedConditionNode {
+        let count = end - start;
+        if count == 1 {
+            leaf(start)
+        } else {
+            let mid = start + count / 2;
+            ResolvedConditionNode::Or(
+                Box::new(build_balanced_or(leaf, start, mid)),
+                Box::new(build_balanced_or(leaf, mid, end)),
+            )
+        }
+    }
+
+    #[test]
+    fn test_decision_tape_identifier_limit_exact_boundary() {
+        let max_valid = ResolvedConditionNode::Identifier(MAX_RULE_IDENTIFIERS - 1);
+        let tape = DecisionTape::compile(&max_valid).expect("MAX - 1 must succeed");
+        assert!(tape.evaluate(|idx| idx == MAX_RULE_IDENTIFIERS - 1));
+        assert!(!tape.evaluate(|idx| idx == 0));
+
+        let at_limit = ResolvedConditionNode::Identifier(MAX_RULE_IDENTIFIERS);
+        let err = DecisionTape::compile(&at_limit).unwrap_err();
+        assert!(matches!(err, CompileError::IdentifierLimitExceeded { .. }));
+
+        // Verify index >= 65536 never silently wraps to u16 (0)
+        let u16_wrap = ResolvedConditionNode::Identifier(65_536);
+        let err_wrap = DecisionTape::compile(&u16_wrap).unwrap_err();
+        assert!(matches!(
+            err_wrap,
+            CompileError::IdentifierLimitExceeded { .. }
+        ));
+    }
+
+    #[test]
+    fn test_decision_tape_ops_limit_exact_boundary() {
+        // Each leaf emits 2 ops (JumpIfFalse + Jump), plus 2 Return ops.
+        // 2047 leaves => 2047 * 2 + 2 = 4096 == MAX_DECISION_OPS.
+        let max_leaves = (MAX_DECISION_OPS - 2) / 2;
+        let at_limit = build_balanced_or(&|_| ResolvedConditionNode::Identifier(0), 0, max_leaves);
+        let tape = DecisionTape::compile(&at_limit).expect("exact MAX_DECISION_OPS must compile");
+        assert_eq!(tape.ops.len(), MAX_DECISION_OPS);
+
+        // One more leaf => 4098 > MAX_DECISION_OPS -> must fail cleanly
+        let over_limit =
+            build_balanced_or(&|_| ResolvedConditionNode::Identifier(0), 0, max_leaves + 1);
+        let err = DecisionTape::compile(&over_limit).unwrap_err();
+        assert!(matches!(
+            err,
+            CompileError::DecisionTapeCapacityExceeded { .. }
+        ));
+    }
+
+    #[test]
+    fn test_decision_tape_quantifier_list_len_and_count_boundaries() {
+        // Exact list length limit
+        let valid_list: Vec<usize> = (0..MAX_QUANTIFIER_LIST_LEN).collect();
+        let node_valid = ResolvedConditionNode::OneOf {
+            count: 1,
+            identifiers: valid_list.clone(),
+        };
+        assert!(DecisionTape::compile(&node_valid).is_ok());
+
+        // List len + 1
+        let mut over_list = valid_list;
+        over_list.push(0);
+        let node_over = ResolvedConditionNode::OneOf {
+            count: 1,
+            identifiers: over_list,
+        };
+        assert!(matches!(
+            DecisionTape::compile(&node_over).unwrap_err(),
+            CompileError::QuantifierLimitExceeded { .. }
+        ));
+
+        // Min matches > u16::MAX must never wrap to 1
+        let wrap_count = ResolvedConditionNode::OneOf {
+            count: 65_537,
+            identifiers: vec![0, 1],
+        };
+        assert!(matches!(
+            DecisionTape::compile(&wrap_count).unwrap_err(),
+            CompileError::QuantifierLimitExceeded { .. }
+        ));
+
+        // Quantifier clauses count at limit vs +1
+        let exact_clauses = build_balanced_or(
+            &|_| ResolvedConditionNode::OneOf {
+                count: 1,
+                identifiers: vec![0],
+            },
+            0,
+            MAX_QUANTIFIER_LISTS,
+        );
+        assert!(DecisionTape::compile(&exact_clauses).is_ok());
+
+        let over_clauses = build_balanced_or(
+            &|_| ResolvedConditionNode::OneOf {
+                count: 1,
+                identifiers: vec![0],
+            },
+            0,
+            MAX_QUANTIFIER_LISTS + 1,
+        );
+        assert!(matches!(
+            DecisionTape::compile(&over_clauses).unwrap_err(),
+            CompileError::QuantifierLimitExceeded { .. }
+        ));
+    }
+
+    #[test]
+    fn test_zero_of_quantifier_rejected_not_all_of() {
+        let idents = vec![crate::types::SearchIdentifier {
+            name: "selection_1".to_string(),
+            groups: vec![],
+        }];
+        let err = compile_condition("0 of selection*", &idents).unwrap_err();
+        assert!(
+            matches!(err, CompileError::UnexpectedToken { .. }),
+            "expected UnexpectedToken for `0 of ...`, got {err:?}"
         );
     }
 }

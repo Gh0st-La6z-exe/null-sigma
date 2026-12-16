@@ -16,8 +16,8 @@
 //
 // PERFORMANCE NOTES:
 //   - Regex patterns are compiled once per rule load, not per event
-//   - Wildcard→regex conversion caches compiled patterns via the engine layer
-//   - CIDR matching uses our existing ioc_matcher crate (via direct implementation)
+//   - Wildcards containing literal spans pre-tokenize at rule load time (`ValueMatchCache`)
+//   - CIDR matching parses IPv4/IPv6 prefixes directly via `std::net::IpAddr`
 // =============================================================================
 
 use crate::event_view::{EventView, FieldInputs};
@@ -89,6 +89,43 @@ pub(crate) fn match_identifier_on_view(
         .any(|group| match_group_on_view(group, view))
 }
 
+#[inline]
+fn resolve_condition_indices<'b>(
+    condition: &FieldCondition,
+    view: &EventView<'_, '_>,
+    stack_indices: &'b mut [usize; 8],
+    heap_indices: &'b mut Vec<usize>,
+) -> &'b [usize] {
+    if condition.field.is_empty() {
+        let total = view.total_values();
+        if total <= 8 {
+            for (i, slot) in stack_indices.iter_mut().enumerate().take(total) {
+                *slot = i;
+            }
+            return &stack_indices[..total];
+        }
+        *heap_indices = (0..total).collect();
+        return heap_indices.as_slice();
+    }
+    if let Some(bit) = condition.field_bit {
+        let slot_idx = view.canonical_slot(bit);
+        if slot_idx != u32::MAX {
+            stack_indices[0] = slot_idx as usize;
+            return &stack_indices[..1];
+        }
+    }
+    let field_folded = condition_field_folded(condition);
+    let Some(stored) = view.field_indices(&field_folded) else {
+        return &[];
+    };
+    if stored.len() <= 8 {
+        stack_indices[..stored.len()].copy_from_slice(stored);
+        return &stack_indices[..stored.len()];
+    }
+    *heap_indices = stored.to_vec();
+    heap_indices.as_slice()
+}
+
 /// Internal fast path that evaluates one field condition against a pre-built
 /// case-insensitive event view.
 #[must_use]
@@ -130,54 +167,9 @@ pub(crate) fn match_field_condition_on_view(
         condition.needs_chars
     };
 
-    let single_slot: [usize; 1];
     let mut stack_indices = [0usize; 8];
-    let heap_indices: Vec<usize>;
-
-    let indices: &[usize] = if condition.field.is_empty() {
-        let total = view.total_values();
-        if total <= 8 {
-            for (i, slot) in stack_indices.iter_mut().enumerate().take(total) {
-                *slot = i;
-            }
-            &stack_indices[..total]
-        } else {
-            heap_indices = (0..total).collect();
-            &heap_indices
-        }
-    } else if let Some(bit) = condition.field_bit {
-        let slot_idx = view.canonical_slot(bit);
-        if slot_idx != u32::MAX {
-            single_slot = [slot_idx as usize];
-            &single_slot
-        } else {
-            let field_folded = condition_field_folded(condition);
-            if let Some(stored) = view.field_indices(&field_folded) {
-                if stored.len() <= 8 {
-                    stack_indices[..stored.len()].copy_from_slice(stored);
-                    &stack_indices[..stored.len()]
-                } else {
-                    heap_indices = stored.to_vec();
-                    &heap_indices
-                }
-            } else {
-                return false;
-            }
-        }
-    } else {
-        let field_folded = condition_field_folded(condition);
-        if let Some(stored) = view.field_indices(&field_folded) {
-            if stored.len() <= 8 {
-                stack_indices[..stored.len()].copy_from_slice(stored);
-                &stack_indices[..stored.len()]
-            } else {
-                heap_indices = stored.to_vec();
-                &heap_indices
-            }
-        } else {
-            return false;
-        }
-    };
+    let mut heap_indices = Vec::new();
+    let indices = resolve_condition_indices(condition, view, &mut stack_indices, &mut heap_indices);
     if indices.is_empty() {
         return false;
     }
@@ -329,7 +321,10 @@ fn handle_exists_on_view(
     // Default behavior (no explicit true/false): field must exist
     let expect_exists = condition.values.first().is_none_or(|v| match v {
         SigmaValue::Boolean(b) => *b,
-        SigmaValue::String(s) => s != "false" && s != "0",
+        SigmaValue::String(s) => {
+            let trimmed = s.trim();
+            !trimmed.eq_ignore_ascii_case("false") && trimmed != "0"
+        }
         SigmaValue::Integer(i) => *i != 0,
         _ => true,
     });
@@ -363,36 +358,39 @@ fn handle_fieldref<S: BuildHasher>(
 
 fn handle_fieldref_on_view(condition: &FieldCondition, view: &mut EventView<'_, '_>) -> bool {
     let subject_field = condition_field_folded(condition);
-    let Some(subject_idx) = view.first_index_for_folded_field(subject_field.as_ref()) else {
-        return false;
+    let subject_indices: Vec<usize> = match view.field_indices(subject_field.as_ref()) {
+        Some(indices) if !indices.is_empty() => indices.to_vec(),
+        _ => return false,
     };
-    view.ensure_folded(subject_idx);
+    for &s_idx in &subject_indices {
+        view.ensure_folded(s_idx);
+    }
 
     let has_contains = condition.modifiers.contains(&ValueModifier::Contains);
     let has_startswith = condition.modifiers.contains(&ValueModifier::StartsWith);
     let has_endswith = condition.modifiers.contains(&ValueModifier::EndsWith);
     let require_all = condition.modifiers.contains(&ValueModifier::All);
 
-    // Resolve referenced field indices up-front and cache their folds, then
-    // compare using borrowed strings (no per-check to_lowercase).
-    let mut referenced: Vec<Option<usize>> = Vec::with_capacity(condition.values.len());
+    // Resolve all value indices per referenced field up-front and cache their folds,
+    // so multi-value / duplicate-key events are checked completely.
+    let mut referenced_groups: Vec<Vec<usize>> = Vec::with_capacity(condition.values.len());
     for value in &condition.values {
         let name_lower = fold_key(&value.as_str_lossy());
-        let idx = view.first_index_for_folded_field(&name_lower);
-        if let Some(i) = idx {
-            view.ensure_folded(i);
+        let r_indices = view
+            .field_indices(&name_lower)
+            .map(<[usize]>::to_vec)
+            .unwrap_or_default();
+        for &r_idx in &r_indices {
+            view.ensure_folded(r_idx);
         }
-        referenced.push(idx);
+        referenced_groups.push(r_indices);
     }
 
-    let subject_lower = view.folded_at(subject_idx);
-    let check = |ref_idx: Option<usize>| -> bool {
-        let Some(i) = ref_idx else {
-            return false;
-        };
+    let compare_pair = |s_idx: usize, r_idx: usize| -> bool {
         // The referenced value is DATA, not a pattern — wildcards in event
         // values must compare literally, so plain string ops are correct.
-        let referenced_lower = view.folded_at(i);
+        let subject_lower = view.folded_at(s_idx);
+        let referenced_lower = view.folded_at(r_idx);
         if has_contains {
             subject_lower.contains(referenced_lower)
         } else if has_startswith {
@@ -404,11 +402,18 @@ fn handle_fieldref_on_view(condition: &FieldCondition, view: &mut EventView<'_, 
         }
     };
 
-    if require_all {
-        referenced.iter().copied().all(check)
-    } else {
-        referenced.iter().copied().any(check)
-    }
+    subject_indices.iter().any(|&s_idx| {
+        if require_all {
+            !referenced_groups.is_empty()
+                && referenced_groups
+                    .iter()
+                    .all(|r_indices| r_indices.iter().any(|&r_idx| compare_pair(s_idx, r_idx)))
+        } else {
+            referenced_groups
+                .iter()
+                .any(|r_indices| r_indices.iter().any(|&r_idx| compare_pair(s_idx, r_idx)))
+        }
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -595,7 +600,7 @@ fn base64_encode(input: &str) -> String {
 #[must_use]
 pub(crate) fn build_value_match_cache(folded: &str) -> ValueMatchCache {
     if let Some(literal) = pattern_literal(folded) {
-        let bloom_mask = crate::bloom::compute_bloom256(&literal);
+        let bloom_mask = crate::bloom::compute_needle_bloom256(&literal);
         ValueMatchCache {
             literal: Some(literal),
             tokens: None,
@@ -626,6 +631,7 @@ enum MatchMode {
 }
 
 #[inline(always)]
+#[allow(clippy::inline_always)]
 fn compute_match_mode(modifiers: &[ValueModifier]) -> MatchMode {
     for m in modifiers {
         match m {
@@ -668,9 +674,7 @@ fn value_matches(
 
     match match_mode {
         MatchMode::Numeric => {
-            if let Some(result) = try_numeric_comparison(sigma_value, field.raw, modifiers) {
-                return result;
-            }
+            return try_numeric_comparison(sigma_value, field.raw, modifiers).unwrap_or(false);
         }
         MatchMode::Cidr => {
             let sigma_str = sigma_value.as_str_lossy();
@@ -847,9 +851,10 @@ fn tokenize_pattern(pattern: &str) -> Vec<PatToken> {
 
 /// If the pattern contains no active wildcards, return its unescaped literal
 /// form (`\*` → `*`, `\\` → `\`). Returns `None` when the pattern has a real
-/// `*` or `?` wildcard. Used by the engine to decide Aho-Corasick eligibility
-/// and to register the correct literal bytes in the automaton.
+/// `*` or `?` wildcard. Used by the engine for literal fast paths and
+/// discriminator / Bloom eligibility.
 #[doc(hidden)]
+#[must_use]
 pub fn pattern_literal(pattern: &str) -> Option<String> {
     let tokens = tokenize_pattern(pattern);
     let mut literal = String::with_capacity(pattern.len());
@@ -946,7 +951,7 @@ fn wildcard_match_wrapped_tokens(
     star_after: bool,
 ) -> bool {
     let mut stack_tokens = [PatToken::Star; 64];
-    let total_len = tokens.len() + (star_before as usize) + (star_after as usize);
+    let total_len = tokens.len() + usize::from(star_before) + usize::from(star_after);
     if total_len <= 64 {
         let mut idx = 0;
         if star_before {
@@ -1078,10 +1083,16 @@ pub(crate) fn regex_pattern_with_flags(pattern: &str, modifiers: &[ValueModifier
 /// Case-insensitive by default per Sigma spec; `|m`/`|s` flag sub-modifiers
 /// enable multi-line and dot-all modes.
 fn regex_matches(pattern: &str, text: &str, modifiers: &[ValueModifier]) -> bool {
+    if pattern.len() > crate::engine::MAX_REGEX_PATTERN_BYTES {
+        return false;
+    }
     let full = regex_pattern_with_flags(pattern, modifiers);
-    match regex::Regex::new(&full) {
+    match regex::RegexBuilder::new(&full)
+        .size_limit(crate::engine::MAX_REGEX_SIZE_LIMIT)
+        .build()
+    {
         Ok(re) => re.is_match(text),
-        Err(_) => false, // Invalid regex → no match (don't crash)
+        Err(_) => false, // Invalid or oversized regex → no match (don't crash)
     }
 }
 
@@ -1113,37 +1124,42 @@ fn try_numeric_comparison(
     }
 
     // Integer precision guard: i64 → f64 loses precision above 2^53
-    // (f64 mantissa is 52 bits). When the Sigma value is an integer AND the
-    // field parses as a whole number, compare in the integer domain to avoid
-    // silent rounding of large counters, timestamps, or port numbers.
-    if let SigmaValue::Integer(n) = sigma_value {
+    // (f64 mantissa is 52 bits). When both the Sigma value and field parse
+    // as whole integers, compare in the i64 domain to avoid silent rounding.
+    let sigma_int_opt = match sigma_value {
+        SigmaValue::Integer(n) => Some(*n),
+        SigmaValue::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    if let Some(n) = sigma_int_opt {
         if let Ok(field_int) = field_value.trim().parse::<i64>() {
             let result = if has_gt {
-                field_int > *n
+                field_int > n
             } else if has_gte {
-                field_int >= *n
+                field_int >= n
             } else if has_lt {
-                field_int < *n
+                field_int < n
             } else {
-                field_int <= *n
+                field_int <= n
             };
             return Some(result);
         }
-        // Field has a decimal component — fall through to f64 comparison.
-        // At this point the sigma integer is small enough that the f64 cast
-        // is exact (real-world counters compared against floats are < 2^53).
     }
 
     let sigma_num = match sigma_value {
         SigmaValue::Integer(n) => *n as f64,
         SigmaValue::Float(f) => *f,
-        SigmaValue::String(s) => s.parse::<f64>().ok()?,
+        SigmaValue::String(s) => s.trim().parse::<f64>().ok()?,
         _ => return Some(false),
     };
 
-    let Ok(field_num) = field_value.parse::<f64>() else {
+    let Ok(field_num) = field_value.trim().parse::<f64>() else {
         return Some(false);
     };
+
+    if !sigma_num.is_finite() || !field_num.is_finite() {
+        return Some(false);
+    }
 
     let result = if has_gt {
         field_num > sigma_num
@@ -1230,54 +1246,9 @@ fn match_field_condition_with_cache_on_view<S2: BuildHasher>(
     let has_regex = condition.modifiers.contains(&ValueModifier::Regex);
     let needs_chars = !has_regex && condition_needs_char_cache(condition, &values_slice);
 
-    let single_slot: [usize; 1];
     let mut stack_indices = [0usize; 8];
-    let heap_indices: Vec<usize>;
-
-    let indices: &[usize] = if condition.field.is_empty() {
-        let total = view.total_values();
-        if total <= 8 {
-            for (i, slot) in stack_indices.iter_mut().enumerate().take(total) {
-                *slot = i;
-            }
-            &stack_indices[..total]
-        } else {
-            heap_indices = (0..total).collect();
-            &heap_indices
-        }
-    } else if let Some(bit) = condition.field_bit {
-        let slot_idx = view.canonical_slot(bit);
-        if slot_idx != u32::MAX {
-            single_slot = [slot_idx as usize];
-            &single_slot
-        } else {
-            let field_folded = condition_field_folded(condition);
-            if let Some(stored) = view.field_indices(&field_folded) {
-                if stored.len() <= 8 {
-                    stack_indices[..stored.len()].copy_from_slice(stored);
-                    &stack_indices[..stored.len()]
-                } else {
-                    heap_indices = stored.to_vec();
-                    &heap_indices
-                }
-            } else {
-                return false;
-            }
-        }
-    } else {
-        let field_folded = condition_field_folded(condition);
-        if let Some(stored) = view.field_indices(&field_folded) {
-            if stored.len() <= 8 {
-                stack_indices[..stored.len()].copy_from_slice(stored);
-                &stack_indices[..stored.len()]
-            } else {
-                heap_indices = stored.to_vec();
-                &heap_indices
-            }
-        } else {
-            return false;
-        }
-    };
+    let mut heap_indices = Vec::new();
+    let indices = resolve_condition_indices(condition, view, &mut stack_indices, &mut heap_indices);
     if indices.is_empty() {
         return false;
     }
@@ -1294,23 +1265,24 @@ fn match_field_condition_with_cache_on_view<S2: BuildHasher>(
 
         let matched = if has_regex {
             let check = |(v_idx, val): (usize, &SigmaValue)| -> bool {
-                if let Some(re) = condition
-                    .values_match_cache
-                    .get(v_idx)
-                    .and_then(|c| c.regex.as_ref())
-                {
-                    re.is_match(field_value)
-                } else {
-                    let pattern = val.as_str_lossy();
-                    let cached = if has_regex_flag_modifiers(&condition.modifiers) {
-                        regex_cache.get(&regex_pattern_with_flags(&pattern, &condition.modifiers))
-                    } else {
-                        regex_cache.get(&pattern)
-                    };
-                    match cached {
-                        Some(re) => re.is_match(field_value),
-                        None => regex_matches(&pattern, field_value, &condition.modifiers),
+                if use_precomputed_folds {
+                    if let Some(re) = condition
+                        .values_match_cache
+                        .get(v_idx)
+                        .and_then(|c| c.regex.as_ref())
+                    {
+                        return re.is_match(field_value);
                     }
+                }
+                let pattern = val.as_str_lossy();
+                let cached = if has_regex_flag_modifiers(&condition.modifiers) {
+                    regex_cache.get(&regex_pattern_with_flags(&pattern, &condition.modifiers))
+                } else {
+                    regex_cache.get(&pattern)
+                };
+                match cached {
+                    Some(re) => re.is_match(field_value),
+                    None => regex_matches(&pattern, field_value, &condition.modifiers),
                 }
             };
             if require_all {
@@ -1321,21 +1293,21 @@ fn match_field_condition_with_cache_on_view<S2: BuildHasher>(
         } else {
             let field = view.match_inputs(idx, needs_chars);
             let match_mode = compute_match_mode(&condition.modifiers);
-            let check = |val: &SigmaValue| -> bool {
-                let value_idx = condition
-                    .values
-                    .iter()
-                    .position(|candidate| candidate == val);
-                let sigma_folded = if use_precomputed_folds {
-                    value_idx
-                        .and_then(|i| condition.values_folded.get(i))
-                        .and_then(|v| v.as_deref())
+            let check = |(v_idx, val): (usize, &SigmaValue)| -> bool {
+                let (sigma_folded, match_cache) = if use_precomputed_folds {
+                    (
+                        condition
+                            .values_folded
+                            .get(v_idx)
+                            .and_then(|v| v.as_deref()),
+                        condition
+                            .values_match_cache
+                            .get(v_idx)
+                            .filter(|c| c.is_populated()),
+                    )
                 } else {
-                    None
+                    (None, None)
                 };
-                let match_cache = value_idx
-                    .and_then(|i| condition.values_match_cache.get(i))
-                    .filter(|c| c.is_populated());
                 value_matches(
                     val,
                     sigma_folded,
@@ -1346,9 +1318,9 @@ fn match_field_condition_with_cache_on_view<S2: BuildHasher>(
                 )
             };
             if require_all {
-                values_slice.iter().all(check)
+                values_slice.iter().enumerate().all(check)
             } else {
-                values_slice.iter().any(check)
+                values_slice.iter().enumerate().any(check)
             }
         };
         if matched {

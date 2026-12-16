@@ -3,7 +3,18 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 
 /// Maximum number of event fields stored on the stack without heap allocation.
-pub(crate) const STACK_VALUES_CAPACITY: usize = 48;
+///
+/// Events exceeding this field count spill overflow values into a heap `Vec` and
+/// bypass the zero-allocation inline guarantee.
+pub const STACK_VALUES_CAPACITY: usize = 48;
+
+/// Maximum per-thread pooled buffers retained across evaluations in `EventScratch`.
+pub const MAX_SCRATCH_POOL_RETAIN: usize = 64;
+
+/// Maximum retained per-buffer capacity (elements/bytes) before shrinking back on reset.
+/// Sized to keep typical multi-kilobyte `CommandLine` / `ScriptBlockText` buffers warm while
+/// releasing pathological megabyte payloads.
+pub const MAX_SCRATCH_ENTRY_CAP: usize = 8_192;
 
 /// Reusable thread-local scratchpad for [`EventView`] to eliminate per-event allocations.
 #[derive(Debug, Default)]
@@ -34,22 +45,66 @@ impl EventScratch {
         Self::default()
     }
 
-    /// Reset and recycle all event data into pools without dropping heap capacity.
+    /// Return retained pool sizes `(keys, vecs, value_strings, char_vecs)` for diagnostics.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_pool_counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.key_pool.len(),
+            self.vec_pool.len(),
+            self.value_string_pool.len(),
+            self.char_vec_pool.len(),
+        )
+    }
+
+    /// Reset and recycle event buffers into pools, bounding high-water retention
+    /// so single oversized events cannot pin unbounded thread-local memory.
     pub(crate) fn reset(&mut self) {
         for (k, mut v) in self.index.drain() {
-            v.clear();
-            self.vec_pool.push(v);
-            self.key_pool.push(k);
+            if self.vec_pool.len() < MAX_SCRATCH_POOL_RETAIN
+                && v.capacity() <= MAX_SCRATCH_ENTRY_CAP
+            {
+                v.clear();
+                self.vec_pool.push(v);
+            }
+            if self.key_pool.len() < MAX_SCRATCH_POOL_RETAIN
+                && k.capacity() <= MAX_SCRATCH_ENTRY_CAP
+            {
+                self.key_pool.push(k);
+            }
         }
+        if self.index.capacity() > MAX_SCRATCH_ENTRY_CAP {
+            self.index.shrink_to(MAX_SCRATCH_POOL_RETAIN);
+        }
+
         for mut s in self.value_folded.drain(..).flatten() {
-            s.clear();
-            self.value_string_pool.push(s);
+            if self.value_string_pool.len() < MAX_SCRATCH_POOL_RETAIN
+                && s.capacity() <= MAX_SCRATCH_ENTRY_CAP
+            {
+                s.clear();
+                self.value_string_pool.push(s);
+            }
         }
+        if self.value_folded.capacity() > MAX_SCRATCH_ENTRY_CAP {
+            self.value_folded.shrink_to(MAX_SCRATCH_POOL_RETAIN);
+        }
+
         for mut v in self.value_chars.drain(..).flatten() {
-            v.clear();
-            self.char_vec_pool.push(v);
+            if self.char_vec_pool.len() < MAX_SCRATCH_POOL_RETAIN
+                && v.capacity() <= MAX_SCRATCH_ENTRY_CAP
+            {
+                v.clear();
+                self.char_vec_pool.push(v);
+            }
         }
+        if self.value_chars.capacity() > MAX_SCRATCH_ENTRY_CAP {
+            self.value_chars.shrink_to(MAX_SCRATCH_POOL_RETAIN);
+        }
+
         self.value_bloom.clear();
+        if self.value_bloom.capacity() > MAX_SCRATCH_ENTRY_CAP {
+            self.value_bloom.shrink_to(MAX_SCRATCH_POOL_RETAIN);
+        }
     }
 }
 
@@ -59,7 +114,7 @@ pub(crate) enum ScratchRef<'s> {
     Owned(Box<EventScratch>),
 }
 
-impl<'s> std::ops::Deref for ScratchRef<'s> {
+impl std::ops::Deref for ScratchRef<'_> {
     type Target = EventScratch;
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -70,7 +125,7 @@ impl<'s> std::ops::Deref for ScratchRef<'s> {
     }
 }
 
-impl<'s> std::ops::DerefMut for ScratchRef<'s> {
+impl std::ops::DerefMut for ScratchRef<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
@@ -93,6 +148,8 @@ pub(crate) struct EventView<'a, 's> {
     total_values: usize,
     canonical_slots: [u32; 64],
     present_fields_mask: u64,
+    /// When true, all Bloom pre-rejection checks are skipped (used for differential parity verification).
+    bypass_bloom: bool,
 }
 
 /// Borrowed representations of an event field value prepared for matching.
@@ -159,15 +216,14 @@ impl<'a, 's> EventView<'a, 's> {
                 for (dst, &src) in key_buf[..key.len()].iter_mut().zip(kbytes) {
                     *dst = src.to_ascii_lowercase();
                 }
-                let folded_str = match std::str::from_utf8(&key_buf[..key.len()]) {
-                    Ok(s) => s,
-                    Err(_) => continue,
+                let Ok(folded_str) = std::str::from_utf8(&key_buf[..key.len()]) else {
+                    continue;
                 };
 
                 if let Some(bit) = crate::field_mask::field_bit(folded_str) {
                     let b = bit as usize;
                     if (present_fields_mask & (1u64 << bit)) == 0 {
-                        canonical_slots[b] = idx as u32;
+                        canonical_slots[b] = u32::try_from(idx).unwrap_or(u32::MAX);
                     } else {
                         canonical_slots[b] = u32::MAX;
                     }
@@ -177,10 +233,16 @@ impl<'a, 's> EventView<'a, 's> {
                 if let Some(entry) = scratch_ref.index.get_mut(folded_str) {
                     entry.push(idx);
                 } else {
-                    let mut k = scratch_ref.key_pool.pop().unwrap_or_default();
+                    let mut k = scratch_ref
+                        .key_pool
+                        .pop()
+                        .unwrap_or_else(|| String::with_capacity(32));
                     k.clear();
                     k.push_str(folded_str);
-                    let mut v = scratch_ref.vec_pool.pop().unwrap_or_default();
+                    let mut v = scratch_ref
+                        .vec_pool
+                        .pop()
+                        .unwrap_or_else(|| Vec::with_capacity(4));
                     v.clear();
                     v.push(idx);
                     scratch_ref.index.insert(k, v);
@@ -190,7 +252,7 @@ impl<'a, 's> EventView<'a, 's> {
                 if let Some(bit) = crate::field_mask::field_bit(&folded) {
                     let b = bit as usize;
                     if (present_fields_mask & (1u64 << bit)) == 0 {
-                        canonical_slots[b] = idx as u32;
+                        canonical_slots[b] = u32::try_from(idx).unwrap_or(u32::MAX);
                     } else {
                         canonical_slots[b] = u32::MAX;
                     }
@@ -214,7 +276,14 @@ impl<'a, 's> EventView<'a, 's> {
             total_values,
             canonical_slots,
             present_fields_mask,
+            bypass_bloom: false,
         }
+    }
+
+    /// Enable or disable Bloom filter bypassing on this view (for differential soundness tests).
+    #[inline]
+    pub(crate) fn set_bypass_bloom(&mut self, bypass: bool) {
+        self.bypass_bloom = bypass;
     }
 
     /// 64-bit mask of canonical fields present in this event.
@@ -292,30 +361,16 @@ impl<'a, 's> EventView<'a, 's> {
             .is_some_and(|indices| !indices.is_empty())
     }
 
-    /// First value index for a folded field name.
-    #[must_use]
-    pub(crate) fn first_index_for_folded_field(&self, field_folded: &str) -> Option<usize> {
-        if let Some(bit) = crate::field_mask::field_bit(field_folded) {
-            let slot = self.canonical_slots[bit as usize];
-            if slot != u32::MAX {
-                return Some(slot as usize);
-            }
-            if (self.present_fields_mask & (1u64 << bit)) == 0 {
-                return None;
-            }
-        }
-        self.scratch
-            .index
-            .get(field_folded)
-            .and_then(|indices| indices.first().copied())
-    }
-
     /// Ensure the folded (lowercased) form of `idx` is cached.
     pub(crate) fn ensure_folded(&mut self, idx: usize) {
         debug_assert!(idx < self.total_values);
         if self.scratch.value_folded[idx].is_none() {
             let raw = self.raw_at(idx);
-            let mut s = self.scratch.value_string_pool.pop().unwrap_or_default();
+            let mut s = self
+                .scratch
+                .value_string_pool
+                .pop()
+                .unwrap_or_else(|| String::with_capacity(128));
             s.clear();
             if raw.is_ascii() {
                 for b in raw.as_bytes() {
@@ -344,7 +399,11 @@ impl<'a, 's> EventView<'a, 's> {
     pub(crate) fn ensure_chars(&mut self, idx: usize) {
         self.ensure_folded(idx);
         if self.scratch.value_chars[idx].is_none() {
-            let mut v = self.scratch.char_vec_pool.pop().unwrap_or_default();
+            let mut v = self
+                .scratch
+                .char_vec_pool
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(128));
             v.clear();
             let folded = self.scratch.value_folded[idx]
                 .as_deref()
@@ -354,21 +413,27 @@ impl<'a, 's> EventView<'a, 's> {
         }
     }
 
-    /// Ensure the Sub-256 bigram bloom filter for `idx` is computed and cached.
+    /// Ensure the 256-bit bigram bloom filter for `idx` is computed and cached.
     pub(crate) fn ensure_bloom(&mut self, idx: usize) {
         debug_assert!(idx < self.total_values);
-        if self.scratch.value_bloom[idx].is_none() {
+        if self.bypass_bloom {
+            self.scratch.value_bloom[idx] = Some(crate::bloom::Bloom256::ALL_ONES);
+        } else if self.scratch.value_bloom[idx].is_none() {
             let raw = self.raw_at(idx);
-            self.scratch.value_bloom[idx] = Some(crate::bloom::compute_bloom256(raw));
+            self.scratch.value_bloom[idx] = Some(crate::bloom::compute_event_bloom256(raw));
         }
     }
 
-    /// Borrow the cached Sub-256 bloom mask. Call [`Self::ensure_bloom`] first.
+    /// Borrow the cached 256-bit bloom mask. Call [`Self::ensure_bloom`] first.
     #[inline]
     #[must_use]
     #[allow(dead_code)]
     pub(crate) fn bloom_at(&self, idx: usize) -> crate::bloom::Bloom256 {
-        self.scratch.value_bloom[idx].expect("ensure_bloom must be called before bloom_at")
+        if self.bypass_bloom {
+            crate::bloom::Bloom256::ALL_ONES
+        } else {
+            self.scratch.value_bloom[idx].expect("ensure_bloom must be called before bloom_at")
+        }
     }
 
     /// Borrow the cached folded char vector. Call [`Self::ensure_chars`] first.
@@ -391,7 +456,7 @@ impl<'a, 's> EventView<'a, 's> {
         }
     }
 
-    /// Borrow raw + folded (+ optional chars) + Sub-256 bloom mask after caches are prepared.
+    /// Borrow raw + folded (+ optional chars) + 256-bit bloom mask after caches are prepared.
     ///
     /// Returns a [`FieldInputs`] view over the value at `idx`.
     #[must_use]
@@ -409,13 +474,23 @@ impl<'a, 's> EventView<'a, 's> {
         } else {
             None
         };
-        let bloom = self.scratch.value_bloom[idx].unwrap_or(crate::bloom::Bloom256::ZERO);
+        let bloom = if self.bypass_bloom {
+            crate::bloom::Bloom256::ALL_ONES
+        } else {
+            self.scratch.value_bloom[idx].unwrap_or(crate::bloom::Bloom256::ZERO)
+        };
         FieldInputs {
             raw,
             folded,
             chars,
             bloom,
         }
+    }
+}
+
+impl Drop for EventView<'_, '_> {
+    fn drop(&mut self) {
+        self.scratch.reset();
     }
 }
 

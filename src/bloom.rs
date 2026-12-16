@@ -1,20 +1,19 @@
 // =============================================================================
-// Sigma Rule Engine — Sub-256 N-Gram Substring Bloom Filter
+// Sigma Rule Engine — 256-Bit Rolling Bigram Bloom Filter (`Bloom256`)
 // =============================================================================
 // High-volume string conditions (especially `CommandLine|contains`) can dominate
-// matcher latency when hundreds of candidate rules search long text buffers.
+// matcher latency when candidate rules search long text buffers.
 //
-// Sub-256 computes a 256-bit rolling bigram bloom filter over case-folded text:
-//   - An event field's bloom mask is computed once in O(L) time.
+// `Bloom256` computes a 256-bit (`[u64; 4]`) rolling bigram filter over
+// ASCII-lowercased text:
+//   - An event field's bloom mask is computed lazily in O(L) time.
+//   - If non-ASCII bytes are present, `Bloom256::ALL_ONES` is returned so
+//     Unicode case-folding edge cases never suffer false-negative pruning.
 //   - A needle's bloom mask is precomputed once at rule load time.
-//   - If `!needle_bloom.is_subset_of(&event_bloom)`, the needle CANNOT be present.
+//   - If `!needle_bloom.is_subset_of(&event_bloom)`, the needle CANNOT match.
 //
-// On real command lines (74-240 characters), a 64-bit filter saturates to 60-92%
-// bit density (37-85% false positive rate). Sub-256 drops saturation below 22-46%,
-// reducing false positives to <4.6% on 74-char command lines.
-//
-// This rejects >95% of non-matching substring checks in 4 bitwise instructions
-// (1 CPU cycle) before any string comparison or scan occurs.
+// Rejects non-matching ASCII substring checks in 4 `u64` bitwise checks before
+// any byte scan occurs.
 // =============================================================================
 
 /// 256-bit rolling bigram bloom filter (`[u64; 4]`).
@@ -24,8 +23,15 @@ pub struct Bloom256(pub [u64; 4]);
 
 impl Bloom256 {
     pub const ZERO: Bloom256 = Bloom256([0; 4]);
+    /// Top element of the 256-bit Bloom lattice (all bits set).
+    ///
+    /// Used on the event/haystack side when non-ASCII Unicode characters prevent
+    /// proving soundness of ASCII-lowercased bigram filtering: every needle mask
+    /// is trivially a subset of `ALL_ONES`, bypassing Bloom rejection cleanly.
+    pub const ALL_ONES: Bloom256 = Bloom256([u64::MAX; 4]);
 
     #[inline(always)]
+    #[allow(clippy::inline_always)]
     #[must_use]
     pub fn count_ones(&self) -> u32 {
         self.0[0].count_ones()
@@ -35,12 +41,14 @@ impl Bloom256 {
     }
 
     #[inline(always)]
+    #[allow(clippy::inline_always)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0[0] == 0 && self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0
     }
 
     #[inline(always)]
+    #[allow(clippy::inline_always, clippy::needless_bitwise_bool)]
     #[must_use]
     pub fn is_subset_of(&self, haystack: &Bloom256) -> bool {
         (self.0[0] & haystack.0[0] == self.0[0])
@@ -50,6 +58,7 @@ impl Bloom256 {
     }
 
     #[inline(always)]
+    #[allow(clippy::inline_always)]
     #[must_use]
     pub fn intersect(&self, other: &Bloom256) -> Bloom256 {
         Bloom256([
@@ -61,6 +70,7 @@ impl Bloom256 {
     }
 
     #[inline(always)]
+    #[allow(clippy::inline_always)]
     #[must_use]
     pub fn union(&self, other: &Bloom256) -> Bloom256 {
         Bloom256([
@@ -72,6 +82,7 @@ impl Bloom256 {
     }
 
     #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub fn set_bit(&mut self, h: usize) {
         let word = (h >> 6) & 3;
         let bit = h & 63;
@@ -100,6 +111,35 @@ pub fn compute_bloom256(s: &str) -> Bloom256 {
         prev = curr;
     }
     bloom
+}
+
+/// Compute a sound 256-bit event-side Bloom filter over an event field value.
+///
+/// When `raw` is strictly ASCII, `raw.to_lowercase()` is byte-for-byte identical
+/// to `raw.to_ascii_lowercase()`, so ASCII bigram hashing is exact.
+/// When `raw` contains any non-ASCII byte (e.g. Unicode uppercase, Kelvin sign `\u{212A}`,
+/// Turkish `\u{0130}`, accented letters), returns `Bloom256::ALL_ONES` to conservatively
+/// disable Bloom pruning rather than risk a false negative from Unicode case-folding.
+#[inline]
+#[must_use]
+pub(crate) fn compute_event_bloom256(raw: &str) -> Bloom256 {
+    if !raw.is_ascii() {
+        return Bloom256::ALL_ONES;
+    }
+    compute_bloom256(raw)
+}
+
+/// Compute a sound 256-bit needle-side Bloom filter over a case-folded literal needle.
+///
+/// Returns `Bloom256::ZERO` (skipping Bloom pruning) whenever the needle contains
+/// any non-ASCII character or fewer than 2 bytes.
+#[inline]
+#[must_use]
+pub(crate) fn compute_needle_bloom256(folded: &str) -> Bloom256 {
+    if !folded.is_ascii() {
+        return Bloom256::ZERO;
+    }
+    compute_bloom256(folded)
 }
 
 /// Compute bloom mask from pattern tokens by accumulating bigrams from all

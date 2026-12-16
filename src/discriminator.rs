@@ -24,23 +24,25 @@ use std::collections::HashMap;
 ///   and cannot soundly constrain the file basename.
 /// - The extracted basename must not contain active wildcards (`*` or `?`).
 #[doc(hidden)]
+#[must_use]
 pub fn extract_image_basename(val: &str, modifiers: &[ValueModifier]) -> Option<String> {
     // Only exact or endswith matching can anchor the final path component.
     let is_endswith = modifiers.contains(&ValueModifier::EndsWith);
     let has_unsupported_modifier = modifiers.iter().any(|m| {
-        matches!(
-            m,
-            ValueModifier::Contains
-                | ValueModifier::StartsWith
-                | ValueModifier::Regex
-                | ValueModifier::Cidr
-                | ValueModifier::FieldRef
-                | ValueModifier::Exists
-                | ValueModifier::Gt
-                | ValueModifier::Gte
-                | ValueModifier::Lt
-                | ValueModifier::Lte
-        )
+        m.is_transform()
+            || matches!(
+                m,
+                ValueModifier::Contains
+                    | ValueModifier::StartsWith
+                    | ValueModifier::Regex
+                    | ValueModifier::Cidr
+                    | ValueModifier::FieldRef
+                    | ValueModifier::Exists
+                    | ValueModifier::Gt
+                    | ValueModifier::Gte
+                    | ValueModifier::Lt
+                    | ValueModifier::Lte
+            )
     });
 
     if has_unsupported_modifier {
@@ -53,22 +55,20 @@ pub fn extract_image_basename(val: &str, modifiers: &[ValueModifier]) -> Option<
     }
 
     // Find the last path separator (`\` or `/`).
-    let component = match s.rfind(['\\', '/']) {
-        Some(pos) => {
-            let rest = &s[pos + 1..];
-            if rest.is_empty() {
-                return None; // Trailing slash, e.g. "C:\dir\"
-            }
-            rest
+    let component = if let Some(pos) = s.rfind(['\\', '/']) {
+        let rest = &s[pos + 1..];
+        if rest.is_empty() {
+            return None; // Trailing slash, e.g. "C:\dir\"
         }
-        None => {
-            // No separator: valid if exact match or if endswith.
-            // But if it has a leading `*` without a slash (e.g. `*cmd.exe`), that could match `anythingcmd.exe`.
-            if is_endswith && s.starts_with('*') {
-                return None;
-            }
-            s
+        rest
+    } else {
+        // No separator: valid ONLY for exact match (`is_endswith == false`).
+        // `Image|endswith: 'cmd.exe'` (without a leading `\` or `/`) matches
+        // `mycmd.exe`, whose basename is `mycmd.exe`, not `cmd.exe`.
+        if is_endswith {
+            return None;
         }
+        s
     };
 
     // Ensure the final component has NO active wildcards and unescape any `\*` or `\?`.
@@ -81,8 +81,9 @@ pub fn extract_image_basename(val: &str, modifiers: &[ValueModifier]) -> Option<
     }
 }
 
-/// Extract a literal EventID integer from a Sigma field pattern and its modifiers.
+/// Extract a literal `EventID` integer from a Sigma field pattern and its modifiers.
 #[doc(hidden)]
+#[must_use]
 pub fn extract_event_id(val: &str, modifiers: &[ValueModifier]) -> Option<u32> {
     if !modifiers.is_empty() {
         return None;
@@ -92,25 +93,33 @@ pub fn extract_event_id(val: &str, modifiers: &[ValueModifier]) -> Option<u32> {
 
 /// Extract a literal pipe name from a Sigma field pattern and its modifiers.
 #[doc(hidden)]
+#[must_use]
 pub fn extract_pipe_name(val: &str, modifiers: &[ValueModifier]) -> Option<String> {
     extract_image_basename(val, modifiers)
 }
 
 /// Extract a literal DNS query name from a Sigma field pattern and its modifiers.
 #[doc(hidden)]
+#[must_use]
 pub fn extract_query_name(val: &str, modifiers: &[ValueModifier]) -> Option<String> {
-    if modifiers.contains(&ValueModifier::Regex) || modifiers.contains(&ValueModifier::Cidr) {
+    // Only exact literal match can soundly constrain the full QueryName key:
+    // substring/prefix/suffix/regex/cidr/numeric/transform/fieldref/exists rules
+    // match values whose full lowercased QueryName is not equal to `val`.
+    if !modifiers.is_empty() {
         return None;
     }
     let s = val.trim();
-    if s.is_empty() || s.contains('*') || s.contains('?') {
+    let literal = pattern_literal(s)?;
+    let folded = literal.to_lowercase();
+    if folded.is_empty() {
         None
     } else {
-        Some(s.to_lowercase())
+        Some(folded)
     }
 }
 
 /// Helper to compute required discriminators for a specific set of field names.
+#[allow(clippy::too_many_lines)]
 fn compute_rule_discriminators_custom<T: Ord + Clone>(
     conditions: &[ConditionNode],
     identifiers: &[SearchIdentifier],
@@ -312,7 +321,7 @@ pub(crate) fn compute_rule_image_loaded_discriminators(
     )
 }
 
-/// Compute the set of EventID values strictly required for this rule to fire.
+/// Compute the set of `EventID` values strictly required for this rule to fire.
 pub(crate) fn compute_rule_event_id_discriminators(
     conditions: &[ConditionNode],
     identifiers: &[SearchIdentifier],
@@ -325,7 +334,7 @@ pub(crate) fn compute_rule_event_id_discriminators(
     )
 }
 
-/// Compute the set of PipeName basenames strictly required for this rule to fire.
+/// Compute the set of `PipeName` basenames strictly required for this rule to fire.
 pub(crate) fn compute_rule_pipe_name_discriminators(
     conditions: &[ConditionNode],
     identifiers: &[SearchIdentifier],
@@ -338,7 +347,7 @@ pub(crate) fn compute_rule_pipe_name_discriminators(
     )
 }
 
-/// Compute the set of QueryName values strictly required for this rule to fire.
+/// Compute the set of `QueryName` values strictly required for this rule to fire.
 pub(crate) fn compute_rule_query_name_discriminators(
     conditions: &[ConditionNode],
     identifiers: &[SearchIdentifier],
@@ -390,6 +399,7 @@ pub(crate) enum MultiFieldDiscriminator {
 /// Compute required discriminators across process and PE metadata fields.
 ///
 /// Handles rules specifying OR-groups across multiple fields (e.g. `selection_img: [- Image: '...', - Description: '...', - OriginalFileName: '...']`).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn compute_rule_multi_field_discriminators(
     conditions: &[ConditionNode],
     identifiers: &[SearchIdentifier],
@@ -463,12 +473,11 @@ pub(crate) fn compute_rule_multi_field_discriminators(
                             let s = val.as_str_lossy();
                             if let Some(lit) = pattern_literal(&s) {
                                 let folded = lit.trim().to_lowercase();
-                                if !folded.is_empty() {
-                                    lits.push(MultiFieldDiscriminator::Description(folded));
-                                } else {
+                                if folded.is_empty() {
                                     valid = false;
                                     break;
                                 }
+                                lits.push(MultiFieldDiscriminator::Description(folded));
                             } else {
                                 valid = false;
                                 break;
@@ -486,12 +495,11 @@ pub(crate) fn compute_rule_multi_field_discriminators(
                             let s = val.as_str_lossy();
                             if let Some(lit) = pattern_literal(&s) {
                                 let folded = lit.trim().to_lowercase();
-                                if !folded.is_empty() {
-                                    lits.push(MultiFieldDiscriminator::Product(folded));
-                                } else {
+                                if folded.is_empty() {
                                     valid = false;
                                     break;
                                 }
+                                lits.push(MultiFieldDiscriminator::Product(folded));
                             } else {
                                 valid = false;
                                 break;
@@ -509,12 +517,11 @@ pub(crate) fn compute_rule_multi_field_discriminators(
                             let s = val.as_str_lossy();
                             if let Some(lit) = pattern_literal(&s) {
                                 let folded = lit.trim().to_lowercase();
-                                if !folded.is_empty() {
-                                    lits.push(MultiFieldDiscriminator::Company(folded));
-                                } else {
+                                if folded.is_empty() {
                                     valid = false;
                                     break;
                                 }
+                                lits.push(MultiFieldDiscriminator::Company(folded));
                             } else {
                                 valid = false;
                                 break;
@@ -705,9 +712,23 @@ fn get_cond_value_bloom(cond: &crate::types::FieldCondition, idx: usize) -> Bloo
     }
 }
 
-/// Compute the mandatory Sub-256 rolling bigram bloom filter for an identifier on a field.
+fn compute_cond_value_bloom(
+    cond: &crate::types::FieldCondition,
+    idx: usize,
+    val: &crate::types::SigmaValue,
+) -> Bloom256 {
+    if cond.modifiers.iter().any(ValueModifier::is_transform) {
+        let s = val.as_str_lossy().to_lowercase();
+        crate::matcher::build_value_match_cache(&s).bloom_mask
+    } else {
+        get_cond_value_bloom(cond, idx)
+    }
+}
+
+/// Compute the mandatory 256-bit rolling bigram bloom filter (`Bloom256`) for an identifier on a field.
 ///
 /// Returns `Bloom256::ZERO` if the identifier does not soundly require bigrams on this field.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn compute_ident_bloom(ident: &SearchIdentifier, field_folded: &str) -> Bloom256 {
     if ident.groups.is_empty() {
         return Bloom256::ZERO;
@@ -737,7 +758,9 @@ pub(crate) fn compute_ident_bloom(ident: &SearchIdentifier, field_folded: &str) 
                 continue;
             }
 
-            if cond.modifiers.contains(&ValueModifier::Regex) {
+            if cond.modifiers.contains(&ValueModifier::Regex)
+                && !cond.modifiers.iter().any(ValueModifier::is_transform)
+            {
                 if cond.values.len() == 1 {
                     let pat = cond.values[0].as_str_lossy();
                     if let Some(b) = extract_regex_mandatory_bloom(&pat) {
@@ -774,19 +797,11 @@ pub(crate) fn compute_ident_bloom(ident: &SearchIdentifier, field_folded: &str) 
                 std::borrow::Cow::Borrowed(&cond.values[..])
             };
 
-            let get_b = |idx: usize, val: &crate::types::SigmaValue| -> Bloom256 {
-                if cond.modifiers.iter().any(ValueModifier::is_transform) {
-                    crate::bloom::compute_bloom256(&val.as_str_lossy().to_lowercase())
-                } else {
-                    get_cond_value_bloom(cond, idx)
-                }
-            };
-
             let is_all = cond.modifiers.contains(&ValueModifier::All);
             if is_all {
                 let mut c_bloom = Bloom256::ZERO;
                 for (v_idx, val) in transformed_values.iter().enumerate() {
-                    let b = get_b(v_idx, val);
+                    let b = compute_cond_value_bloom(cond, v_idx, val);
                     if !b.is_empty() {
                         c_bloom = c_bloom.union(&b);
                     }
@@ -798,7 +813,7 @@ pub(crate) fn compute_ident_bloom(ident: &SearchIdentifier, field_folded: &str) 
             } else {
                 let mut c_bloom: Option<Bloom256> = None;
                 for (v_idx, val) in transformed_values.iter().enumerate() {
-                    let b = get_b(v_idx, val);
+                    let b = compute_cond_value_bloom(cond, v_idx, val);
                     if b.is_empty() {
                         c_bloom = Some(Bloom256::ZERO);
                         break;
@@ -923,13 +938,12 @@ pub(crate) fn compute_rule_mandatory_bloom(
     (255, Bloom256::ZERO)
 }
 
-/// Extract a sound mandatory Sub-256 Bloom filter for unquantified literals in a regex pattern.
+/// Extract a sound mandatory 256-bit `Bloom256` filter for unquantified literals in a regex pattern.
 #[doc(hidden)]
+#[must_use]
 pub fn extract_regex_mandatory_bloom(pat: &str) -> Option<Bloom256> {
     use regex_syntax::ast::parse::Parser;
     use regex_syntax::ast::Ast;
-
-    let ast = Parser::new().parse(pat).ok()?;
 
     fn walk_concat(asts: &[Ast]) -> Bloom256 {
         let mut cur_run = String::new();
@@ -937,13 +951,12 @@ pub fn extract_regex_mandatory_bloom(pat: &str) -> Option<Bloom256> {
 
         for ast in asts {
             match ast {
-                Ast::Literal(lit) => {
+                Ast::Literal(lit) if lit.c.is_ascii() => {
                     cur_run.push(lit.c);
                 }
-                Ast::Flags(_) => {}
                 _ => {
                     if cur_run.len() >= 2 {
-                        let b = crate::bloom::compute_bloom256(&cur_run.to_lowercase());
+                        let b = crate::bloom::compute_bloom256(&cur_run);
                         union_bloom = union_bloom.union(&b);
                     }
                     cur_run.clear();
@@ -959,7 +972,7 @@ pub fn extract_regex_mandatory_bloom(pat: &str) -> Option<Bloom256> {
         }
 
         if cur_run.len() >= 2 {
-            let b = crate::bloom::compute_bloom256(&cur_run.to_lowercase());
+            let b = crate::bloom::compute_bloom256(&cur_run);
             union_bloom = union_bloom.union(&b);
         }
 
@@ -968,14 +981,6 @@ pub fn extract_regex_mandatory_bloom(pat: &str) -> Option<Bloom256> {
 
     fn walk_ast(ast: &Ast) -> Bloom256 {
         match ast {
-            Ast::Literal(lit) => {
-                let s = lit.c.to_string();
-                if s.len() >= 2 {
-                    crate::bloom::compute_bloom256(&s.to_lowercase())
-                } else {
-                    Bloom256::ZERO
-                }
-            }
             Ast::Concat(concat) => walk_concat(&concat.asts),
             Ast::Group(group) => walk_ast(&group.ast),
             Ast::Alternation(alt) => {
@@ -992,29 +997,32 @@ pub fn extract_regex_mandatory_bloom(pat: &str) -> Option<Bloom256> {
                 }
                 intersect.unwrap_or(Bloom256::ZERO)
             }
+            // Single characters (0 bigrams regardless of UTF-8 byte width) and unsupported nodes.
             _ => Bloom256::ZERO,
         }
     }
 
+    let ast = Parser::new().parse(pat).ok()?;
     let b = walk_ast(&ast);
-    if !b.is_empty() {
-        Some(b)
-    } else {
+    if b.is_empty() {
         None
+    } else {
+        Some(b)
     }
 }
 
-/// Check if a field condition strictly requires non-ASCII characters.
+/// Check if a field condition strictly requires non-ASCII characters after case folding.
 fn cond_requires_non_ascii(cond: &crate::types::FieldCondition) -> bool {
     if cond.modifiers.contains(&ValueModifier::Exists)
         || cond.modifiers.contains(&ValueModifier::Wide)
         || cond.modifiers.contains(&ValueModifier::Regex)
+        || cond.modifiers.iter().any(ValueModifier::is_transform)
         || cond.values.is_empty()
     {
         return false;
     }
     cond.values.iter().all(|v| {
-        let s = v.as_str_lossy();
+        let s = v.as_str_lossy().to_lowercase();
         !s.is_empty() && !s.is_ascii()
     })
 }
@@ -1038,9 +1046,9 @@ pub(crate) enum SingleCheck {
     ParentImageBasename(String),
     /// Event parent binary basename (lowercased) must match one of these names.
     ParentImageBasenameSet(Vec<String>),
-    /// Event OriginalFileName basename (lowercased) must match this exact name.
+    /// Event `OriginalFileName` basename (lowercased) must match this exact name.
     OriginalFileBasename(String),
-    /// Event OriginalFileName basename (lowercased) must match one of these names.
+    /// Event `OriginalFileName` basename (lowercased) must match one of these names.
     OriginalFileBasenameSet(Vec<String>),
     /// All of these single checks must pass (conjunction).
     All(Vec<SingleCheck>),
@@ -1058,6 +1066,7 @@ pub(crate) enum BranchCheck {
     Any,
 }
 
+#[allow(clippy::too_many_lines)]
 fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<SingleCheck> {
     if cond.modifiers.contains(&ValueModifier::Exists) {
         return None;
@@ -1081,9 +1090,8 @@ fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<Single
             bases.dedup();
             if bases.len() == 1 {
                 return Some(SingleCheck::ImageBasename(bases.swap_remove(0)));
-            } else {
-                return Some(SingleCheck::ImageBasenameSet(bases));
             }
+            return Some(SingleCheck::ImageBasenameSet(bases));
         }
     }
 
@@ -1105,9 +1113,8 @@ fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<Single
             bases.dedup();
             if bases.len() == 1 {
                 return Some(SingleCheck::OriginalFileBasename(bases.swap_remove(0)));
-            } else {
-                return Some(SingleCheck::OriginalFileBasenameSet(bases));
             }
+            return Some(SingleCheck::OriginalFileBasenameSet(bases));
         }
     }
 
@@ -1129,9 +1136,8 @@ fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<Single
             bases.dedup();
             if bases.len() == 1 {
                 return Some(SingleCheck::ParentImageBasename(bases.swap_remove(0)));
-            } else {
-                return Some(SingleCheck::ParentImageBasenameSet(bases));
             }
+            return Some(SingleCheck::ParentImageBasenameSet(bases));
         }
     }
 
@@ -1144,7 +1150,7 @@ fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<Single
 
     // 5. Regex mandatory bloom extraction
     if cond.modifiers.contains(&ValueModifier::Regex)
-        && !cond.modifiers.contains(&ValueModifier::Wide)
+        && !cond.modifiers.iter().any(ValueModifier::is_transform)
         && !cond.modifiers.contains(&ValueModifier::FieldRef)
     {
         if cond.values.len() == 1 {
@@ -1196,19 +1202,11 @@ fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<Single
             std::borrow::Cow::Borrowed(&cond.values[..])
         };
 
-        let get_b = |idx: usize, val: &crate::types::SigmaValue| -> Bloom256 {
-            if cond.modifiers.iter().any(ValueModifier::is_transform) {
-                crate::bloom::compute_bloom256(&val.as_str_lossy().to_lowercase())
-            } else {
-                get_cond_value_bloom(cond, idx)
-            }
-        };
-
         let is_all = cond.modifiers.contains(&ValueModifier::All);
         if is_all {
             let mut c_bloom = Bloom256::ZERO;
             for (v_idx, val) in transformed_values.iter().enumerate() {
-                let b = get_b(v_idx, val);
+                let b = compute_cond_value_bloom(cond, v_idx, val);
                 if !b.is_empty() {
                     c_bloom = c_bloom.union(&b);
                 }
@@ -1220,7 +1218,7 @@ fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<Single
                 });
             }
         } else if transformed_values.len() == 1 {
-            let b = get_b(0, &transformed_values[0]);
+            let b = compute_cond_value_bloom(cond, 0, &transformed_values[0]);
             if !b.is_empty() {
                 return Some(SingleCheck::FieldBloom { slot, bloom: b });
             }
@@ -1229,7 +1227,7 @@ fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<Single
             let mut all_have_blooms = true;
             let mut blooms = Vec::with_capacity(transformed_values.len());
             for (v_idx, val) in transformed_values.iter().enumerate() {
-                let b = get_b(v_idx, val);
+                let b = compute_cond_value_bloom(cond, v_idx, val);
                 if b.is_empty() {
                     all_have_blooms = false;
                 } else {
@@ -1553,6 +1551,45 @@ mod tests {
             extract_image_basename(r"C:\Windows\", &[ValueModifier::StartsWith]),
             None
         );
+        // EndsWith without path separator can match suffix of another basename (e.g. `mycmd.exe`)
+        assert_eq!(
+            extract_image_basename("cmd.exe", &[ValueModifier::EndsWith]),
+            None
+        );
+        // Transform modifiers must return None so unencoded names never act as discriminators
+        assert_eq!(
+            extract_image_basename("cmd.exe", &[ValueModifier::Base64]),
+            None
+        );
+        assert_eq!(
+            extract_image_basename(
+                r"\foo-bar.exe",
+                &[ValueModifier::EndsWith, ValueModifier::Windash]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_extract_query_name_soundness() {
+        assert_eq!(
+            extract_query_name("Evil.COM", &[]),
+            Some("evil.com".to_string())
+        );
+        assert_eq!(
+            extract_query_name(r"foo\\bar.com", &[]),
+            Some(r"foo\bar.com".to_string())
+        );
+        assert_eq!(extract_query_name("evil", &[ValueModifier::Contains]), None);
+        assert_eq!(
+            extract_query_name(".evil.com", &[ValueModifier::EndsWith]),
+            None
+        );
+        assert_eq!(
+            extract_query_name("evil.", &[ValueModifier::StartsWith]),
+            None
+        );
+        assert_eq!(extract_query_name("sub", &[ValueModifier::Windash]), None);
     }
 
     #[test]

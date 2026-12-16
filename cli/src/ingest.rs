@@ -45,11 +45,15 @@ pub struct ErrorCounters {
     pub err_flatten_not_object: u64,
     pub err_flatten_depth: u64,
     pub err_flatten_fields: u64,
+    pub err_flatten_collision: u64,
 }
 
 impl ErrorCounters {
     pub fn flatten_total(&self) -> u64 {
-        self.err_flatten_not_object + self.err_flatten_depth + self.err_flatten_fields
+        self.err_flatten_not_object
+            + self.err_flatten_depth
+            + self.err_flatten_fields
+            + self.err_flatten_collision
     }
 
     pub fn total(&self) -> u64 {
@@ -63,6 +67,7 @@ impl ErrorCounters {
         self.err_flatten_not_object += other.err_flatten_not_object;
         self.err_flatten_depth += other.err_flatten_depth;
         self.err_flatten_fields += other.err_flatten_fields;
+        self.err_flatten_collision += other.err_flatten_collision;
     }
 }
 
@@ -113,6 +118,7 @@ fn record_flatten_error(counters: &mut ErrorCounters, err: &FlattenError) {
         FlattenError::NotAnObject => counters.err_flatten_not_object += 1,
         FlattenError::DepthExceeded { .. } => counters.err_flatten_depth += 1,
         FlattenError::FieldsExceeded { .. } => counters.err_flatten_fields += 1,
+        FlattenError::PathCollision { .. } => counters.err_flatten_collision += 1,
         FlattenError::Parse(_) => {}
     }
 }
@@ -122,6 +128,7 @@ fn flatten_error_kind(err: &FlattenError) -> &'static str {
         FlattenError::NotAnObject => "flatten_not_object",
         FlattenError::DepthExceeded { .. } => "flatten_depth",
         FlattenError::FieldsExceeded { .. } => "flatten_fields",
+        FlattenError::PathCollision { .. } => "flatten_collision",
         FlattenError::Parse(_) => "json_parse",
     }
 }

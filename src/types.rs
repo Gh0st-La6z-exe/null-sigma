@@ -334,7 +334,7 @@ pub struct ValueMatchCache {
     pub literal: Option<String>,
     /// Pre-tokenized pattern when active wildcards require the wildcard matcher.
     pub tokens: Option<Vec<PatToken>>,
-    /// 256-bit bigram bloom filter mask for substring/literal pre-rejection (Sub-256).
+    /// 256-bit bigram bloom filter mask for substring/literal pre-rejection (`Bloom256`).
     pub bloom_mask: crate::bloom::Bloom256,
     /// Pre-compiled regex when the condition uses the `re` modifier.
     pub regex: Option<regex::Regex>,
@@ -676,8 +676,9 @@ impl fmt::Display for RuleStatus {
 /// Result of evaluating a single event against a single rule.
 ///
 /// Borrows strings and slices directly from the compiled rule in the engine,
-/// guaranteeing zero heap allocations during event evaluation when results
-/// are collected into a pre-allocated vector via [`SigmaEngine::evaluate_event_into`].
+/// avoiding output-vector heap allocations during event evaluation on warmed
+/// worker threads (`<= 48` inline fields) when results are collected into a
+/// pre-allocated vector via [`crate::SigmaEngine::evaluate_event_into`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuleMatch<'a> {
     /// The rule that matched.

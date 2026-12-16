@@ -130,6 +130,24 @@ pub(crate) fn bit_field(bit: u8) -> Option<&'static str> {
         43 => Some("grantedaccess"),
         44 => Some("hostapplication"),
         45 => Some("hostname"),
+        46 => Some("newvalue"),
+        47 => Some("oldvalue"),
+        48 => Some("threatname"),
+        49 => Some("path"),
+        50 => Some("comm"),
+        51 => Some("exe"),
+        52 => Some("key"),
+        53 => Some("syscall"),
+        54 => Some("cwd"),
+        55 => Some("proctitle"),
+        56 => Some("md5"),
+        57 => Some("sha1"),
+        58 => Some("sha256"),
+        59 => Some("imphash"),
+        60 => Some("utctime"),
+        61 => Some("creationutctime"),
+        62 => Some("signature"),
+        63 => Some("signed"),
         _ => None,
     }
 }
@@ -221,9 +239,15 @@ mod tests {
         for (expected_bit, name) in primary_fields.iter().enumerate() {
             let bit = field_bit(name).expect("must be mapped");
             assert_eq!(bit as usize, expected_bit, "field {name} at wrong bit");
+            assert_eq!(
+                bit_field(bit),
+                Some(*name),
+                "bit_field({bit}) must round-trip to {name}"
+            );
             assert!(!seen[bit as usize], "bit {bit} used multiple times");
             seen[bit as usize] = true;
         }
+        assert_eq!(bit_field(64), None);
 
         assert!(seen.iter().all(|&b| b), "all 64 bits must be covered");
     }
