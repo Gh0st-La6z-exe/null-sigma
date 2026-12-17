@@ -33,8 +33,8 @@ pub struct FieldMapping {
 }
 
 /// Each entry is `(sigma_name, canonical_name)`. Keys are lowercased at insert
-/// time via the `add()` helper. This table is the single source of truth for
-/// all field name translations and can be extended without touching `new()`.
+/// time via `FieldMapping::insert_mapping`. This table is the single source of
+/// truth for all field name translations and can be extended without touching `new()`.
 const SIGMA_FIELD_PAIRS: &[(&str, &str)] = &[
     // Sysmon Process Events (EID 1, 5, 6, 7, 8, 9, 10, 25)
     ("CommandLine", "command_line"),
@@ -101,6 +101,7 @@ const SIGMA_FIELD_PAIRS: &[(&str, &str)] = &[
     ("IsExecutable", "is_executable"),
     ("Archived", "archived"),
     // Windows Security Log
+    ("EventID", "event_id"),
     ("TargetUserName", "target_user_name"),
     ("TargetDomainName", "target_domain_name"),
     ("SubjectUserName", "subject_user_name"),
@@ -164,48 +165,83 @@ impl FieldMapping {
     /// Covers Sysmon, Windows Security, Linux auditd, and generic fields.
     #[must_use]
     pub fn new() -> Self {
-        let mut mappings = HashMap::with_capacity(SIGMA_FIELD_PAIRS.len());
-        let mut reverse = HashMap::with_capacity(SIGMA_FIELD_PAIRS.len());
+        let mut fm = Self {
+            mappings: HashMap::with_capacity(SIGMA_FIELD_PAIRS.len()),
+            reverse: HashMap::with_capacity(SIGMA_FIELD_PAIRS.len()),
+        };
         for &(sigma, canonical) in SIGMA_FIELD_PAIRS {
-            let sigma_lower = sigma.to_lowercase();
-            let canonical_lower = canonical.to_lowercase();
-            reverse
-                .entry(canonical_lower)
-                .or_insert_with(|| sigma_lower.clone());
-            add(&mut mappings, sigma, canonical);
+            fm.insert_mapping(sigma, canonical);
         }
-        FieldMapping { mappings, reverse }
+        fm
     }
 
     /// Create an empty mapping (for testing or when no translation is wanted).
     #[must_use]
     pub fn empty() -> Self {
-        FieldMapping {
+        Self {
             mappings: HashMap::new(),
             reverse: HashMap::new(),
         }
     }
 
-    /// Add a custom field mapping.
-    pub fn add_mapping(&mut self, sigma_name: &str, canonical_name: &str) {
+    /// Insert or update a single `sigma_name` → `canonical_name` entry while
+    /// keeping `reverse` consistent on overrides.
+    fn insert_mapping(&mut self, sigma_name: &str, canonical_name: &str) {
         let sigma_lower = sigma_name.to_lowercase();
         let canonical_lower = canonical_name.to_lowercase();
-        self.reverse
-            .entry(canonical_lower)
-            .or_insert_with(|| sigma_lower.clone());
-        self.mappings
-            .insert(sigma_lower, canonical_name.to_string());
+        if let Some(old_canonical) = self
+            .mappings
+            .insert(sigma_lower.clone(), canonical_name.to_string())
+        {
+            let old_canonical_lower = old_canonical.to_lowercase();
+            if old_canonical_lower != canonical_lower
+                && self.reverse.get(&old_canonical_lower) == Some(&sigma_lower)
+            {
+                self.reverse.remove(&old_canonical_lower);
+                if let Some(fallback_sigma) = self
+                    .mappings
+                    .iter()
+                    .filter(|(_, v)| v.to_lowercase() == old_canonical_lower)
+                    .map(|(k, _)| k)
+                    .min()
+                {
+                    self.reverse
+                        .insert(old_canonical_lower, fallback_sigma.clone());
+                }
+            }
+        }
+        self.reverse.entry(canonical_lower).or_insert(sigma_lower);
+    }
+
+    /// Check whether `event` already contains a key matching `target_lower`
+    /// case-insensitively (zero-allocation for ASCII keys).
+    fn contains_key_ci(event: &HashMap<String, String>, target_lower: &str) -> bool {
+        if target_lower.is_ascii() {
+            event.keys().any(|existing| {
+                if existing.is_ascii() {
+                    existing.eq_ignore_ascii_case(target_lower)
+                } else {
+                    existing.to_lowercase() == target_lower
+                }
+            })
+        } else {
+            event
+                .keys()
+                .any(|existing| existing.to_lowercase() == target_lower)
+        }
+    }
+
+    /// Add a custom field mapping.
+    pub fn add_mapping(&mut self, sigma_name: &str, canonical_name: &str) {
+        self.insert_mapping(sigma_name, canonical_name);
     }
 
     /// Add multiple custom mappings at once.
     pub fn add_mappings(&mut self, map: &HashMap<String, String>) {
-        for (k, v) in map {
-            let sigma_lower = k.to_lowercase();
-            let canonical_lower = v.to_lowercase();
-            self.reverse
-                .entry(canonical_lower)
-                .or_insert_with(|| sigma_lower.clone());
-            self.mappings.insert(sigma_lower, v.clone());
+        let mut entries: Vec<(&String, &String)> = map.iter().collect();
+        entries.sort_by_key(|(a, _)| *a);
+        for (k, v) in entries {
+            self.insert_mapping(k, v);
         }
     }
 
@@ -262,35 +298,25 @@ impl FieldMapping {
         let mut stack_buf = [0u8; 64];
         let mut aliases: Vec<(String, String)> = Vec::new();
         for (key, value) in event {
-            let (sigma_lower, is_same) = if key.len() <= 64 && key.is_ascii() {
+            let owned_lower;
+            let key_lower = if key.len() <= stack_buf.len() && key.is_ascii() {
                 for (dst, &src) in stack_buf[..key.len()].iter_mut().zip(key.as_bytes()) {
                     *dst = src.to_ascii_lowercase();
                 }
-                if let Ok(lower_str) = std::str::from_utf8(&stack_buf[..key.len()]) {
-                    if let Some(target) = self.reverse.get(lower_str) {
-                        (Some(target.as_str()), lower_str == target.as_str())
-                    } else {
-                        (None, false)
-                    }
-                } else {
-                    (None, false)
-                }
+                std::str::from_utf8(&stack_buf[..key.len()]).ok()
             } else {
-                let key_lower = key.to_lowercase();
-                if let Some(target) = self.reverse.get(&key_lower) {
-                    (Some(target.as_str()), key_lower == target.as_str())
-                } else {
-                    (None, false)
-                }
+                owned_lower = key.to_lowercase();
+                Some(owned_lower.as_str())
             };
 
-            if let Some(target_lower) = sigma_lower {
-                if is_same {
-                    continue;
-                }
-                if !event.contains_key(target_lower) {
-                    aliases.push((target_lower.to_string(), value.clone()));
-                }
+            let Some(lower_str) = key_lower else {
+                continue;
+            };
+            let Some(target_lower) = self.reverse.get(lower_str) else {
+                continue;
+            };
+            if lower_str != target_lower.as_str() && !Self::contains_key_ci(event, target_lower) {
+                aliases.push((target_lower.clone(), value.clone()));
             }
         }
 
@@ -326,7 +352,153 @@ impl Default for FieldMapping {
     }
 }
 
-/// Helper to insert the lowercased Sigma name → canonical application name pair.
-fn add(map: &mut HashMap<String, String>, sigma: &str, canonical: &str) {
-    map.insert(sigma.to_lowercase(), canonical.to_string());
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+    use std::collections::HashSet;
+
+    #[test]
+    fn default_pairs_are_unique_and_include_event_id() {
+        let mut sigma_seen = HashSet::new();
+        let mut canonical_seen = HashSet::new();
+        for &(sigma, canonical) in SIGMA_FIELD_PAIRS {
+            assert!(
+                sigma_seen.insert(sigma.to_lowercase()),
+                "duplicate sigma key in SIGMA_FIELD_PAIRS: {sigma}"
+            );
+            assert!(
+                canonical_seen.insert(canonical.to_lowercase()),
+                "duplicate canonical key in SIGMA_FIELD_PAIRS: {canonical}"
+            );
+        }
+
+        let fm = FieldMapping::new();
+        assert_eq!(fm.translate("EventID"), "event_id");
+        assert_eq!(fm.translate("eventid"), "event_id");
+
+        let mut event = HashMap::new();
+        event.insert("event_id".to_string(), "4688".to_string());
+        let enriched = fm.enrich_event_cow(&event);
+        assert!(matches!(enriched, Cow::Owned(_)));
+        assert_eq!(enriched.get("eventid").map(String::as_str), Some("4688"));
+        assert_eq!(enriched.get("event_id").map(String::as_str), Some("4688"));
+    }
+
+    #[test]
+    fn enrich_event_cow_case_insensitive_collision_avoids_duplicates() {
+        let fm = FieldMapping::new();
+
+        // When EventID (mixed/upper case) is already present alongside event_id,
+        // enrich_event_cow must not insert a duplicate lowercase "eventid" key.
+        let mut event = HashMap::new();
+        event.insert("EventID".to_string(), "4688".to_string());
+        event.insert("event_id".to_string(), "1".to_string());
+        let enriched = fm.enrich_event_cow(&event);
+        assert!(matches!(enriched, Cow::Borrowed(_)));
+        assert_eq!(enriched.len(), 2);
+        assert_eq!(enriched.get("EventID").map(String::as_str), Some("4688"));
+        assert!(!enriched.contains_key("eventid"));
+
+        // Mixed-case CommandLine already present alongside command_line.
+        let mut cmd_event = HashMap::new();
+        cmd_event.insert("CommandLine".to_string(), "whoami".to_string());
+        cmd_event.insert("command_line".to_string(), "id".to_string());
+        let cmd_enriched = fm.enrich_event_cow(&cmd_event);
+        assert!(matches!(cmd_enriched, Cow::Borrowed(_)));
+        assert!(!cmd_enriched.contains_key("commandline"));
+
+        // Custom mapping with mixed-case Sigma key already present.
+        let mut custom = FieldMapping::new();
+        custom.add_mapping("Image", "process.executable");
+        let mut img_event = HashMap::new();
+        img_event.insert("Image".to_string(), "a.exe".to_string());
+        img_event.insert("process.executable".to_string(), "b.exe".to_string());
+        let img_enriched = custom.enrich_event_cow(&img_event);
+        assert!(matches!(img_enriched, Cow::Borrowed(_)));
+        assert!(!img_enriched.contains_key("image"));
+
+        // Non-ASCII custom field key collision check.
+        let mut unicode_map = FieldMapping::empty();
+        unicode_map.add_mapping("Üser", "app_user");
+        let mut unicode_event = HashMap::new();
+        unicode_event.insert("ÜSER".to_string(), "alice".to_string());
+        unicode_event.insert("app_user".to_string(), "bob".to_string());
+        let unicode_enriched = unicode_map.enrich_event_cow(&unicode_event);
+        assert!(matches!(unicode_enriched, Cow::Borrowed(_)));
+        assert!(!unicode_enriched.contains_key("üser"));
+    }
+
+    #[test]
+    fn add_mapping_override_updates_reverse_consistently() {
+        let mut fm = FieldMapping::new();
+        fm.add_mapping("CommandLine", "process.command_line");
+        assert_eq!(fm.translate("CommandLine"), "process.command_line");
+
+        // Old canonical name must no longer reverse-map to "commandline".
+        let mut old_event = HashMap::new();
+        old_event.insert("command_line".to_string(), "legacy".to_string());
+        let old_enriched = fm.enrich_event_cow(&old_event);
+        assert!(matches!(old_enriched, Cow::Borrowed(_)));
+        assert!(!old_enriched.contains_key("commandline"));
+
+        // New canonical name must reverse-map to "commandline".
+        let mut new_event = HashMap::new();
+        new_event.insert("process.command_line".to_string(), "whoami".to_string());
+        let new_enriched = fm.enrich_event_cow(&new_event);
+        assert!(matches!(new_enriched, Cow::Owned(_)));
+        assert_eq!(
+            new_enriched.get("commandline").map(String::as_str),
+            Some("whoami")
+        );
+
+        // Shared canonical fallback when one of two aliases is remapped.
+        let mut shared = FieldMapping::empty();
+        shared.add_mapping("AliasA", "shared_col");
+        shared.add_mapping("AliasB", "shared_col");
+        shared.add_mapping("AliasA", "other_col");
+
+        let mut shared_event = HashMap::new();
+        shared_event.insert("shared_col".to_string(), "v1".to_string());
+        let shared_enriched = shared.enrich_event_cow(&shared_event);
+        assert_eq!(
+            shared_enriched.get("aliasb").map(String::as_str),
+            Some("v1")
+        );
+        assert!(!shared_enriched.contains_key("aliasa"));
+
+        let mut other_event = HashMap::new();
+        other_event.insert("other_col".to_string(), "v2".to_string());
+        let other_enriched = shared.enrich_event_cow(&other_event);
+        assert_eq!(other_enriched.get("aliasa").map(String::as_str), Some("v2"));
+    }
+
+    #[test]
+    fn add_mappings_override_maintains_reverse_consistency() {
+        let mut fm = FieldMapping::new();
+        let mut overrides = HashMap::new();
+        overrides.insert("Image".to_string(), "process.executable".to_string());
+        overrides.insert("EventID".to_string(), "winlog.event_id".to_string());
+        fm.add_mappings(&overrides);
+
+        let mut old_event = HashMap::new();
+        old_event.insert("event_id".to_string(), "4688".to_string());
+        let old_enriched = fm.enrich_event_cow(&old_event);
+        assert!(matches!(old_enriched, Cow::Borrowed(_)));
+        assert!(!old_enriched.contains_key("eventid"));
+
+        let mut new_event = HashMap::new();
+        new_event.insert("winlog.event_id".to_string(), "4688".to_string());
+        new_event.insert("process.executable".to_string(), "cmd.exe".to_string());
+        let new_enriched = fm.enrich_event_cow(&new_event);
+        assert!(matches!(new_enriched, Cow::Owned(_)));
+        assert_eq!(
+            new_enriched.get("eventid").map(String::as_str),
+            Some("4688")
+        );
+        assert_eq!(
+            new_enriched.get("image").map(String::as_str),
+            Some("cmd.exe")
+        );
+    }
 }
