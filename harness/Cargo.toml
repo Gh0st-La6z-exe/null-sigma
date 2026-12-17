@@ -2,7 +2,7 @@
 # null-sigma-harness — Head-to-head benchmark harness (Roadmap item 3)
 #
 # Standalone crate: NOT a member of the null-sigma build. The core crate keeps
-# its three dependencies; competitor engines are dependencies of this harness
+# its four direct dependencies; competitor engines are dependencies of this harness
 # only. Never published.
 # =============================================================================
 

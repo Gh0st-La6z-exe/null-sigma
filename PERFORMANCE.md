@@ -1,6 +1,6 @@
 # null-sigma — Performance Engineering Report
 
-*Current Baseline Build: `2026-12-15` (Post-Audit Hardening & 14-File Core Correctness Sweep)*  
+*Current Baseline Build: `2026-12-16` (Post-Audit Hardening, Core Sweep & Pedantic Clippy Clean)*  
 *Baseline Hardware: Windows 11 x86_64, Intel Core i7 (Kaby Lake, 4 Cores / 8 SMT Threads), `rustc 1.98.1`, `--release`, SigmaHQ commit `53b90df`*
 
 For full terminal logs, historical multi-minute soak results (`v0.1.5`), and head-to-head fairness disclosures, see [`EMPIRICAL_PROOF.md`](EMPIRICAL_PROOF.md).
@@ -62,53 +62,54 @@ Preserved as permanent engineering guardrails:
 
 ---
 
-## 4. Current Criterion & Head-to-Head Measurements (`2026-12-15`)
+## 4. Current Criterion & Head-to-Head Measurements (`2026-12-16`)
 
-All numbers below were measured on the current hardened build (`Windows 11 x86_64`, Core i7 Kaby Lake 4C/8T, `rustc 1.98.1`, `--release`, SigmaHQ `53b90df`).
+All numbers below were measured sequentially on the hardened `5136fa0` build (`Windows 11 x86_64`, Core i7 Kaby Lake 4C/8T, `rustc 1.98.1`, `--release`, SigmaHQ `53b90df`).
 
 ### 4a. Core & JSON Criterion Suites (`sigma_bench`, `json_bench`)
 
-| Benchmark | Measured Latency (`2026-12-15`) | Scope |
+| Benchmark | Measured Latency (`2026-12-16`) | Scope |
 |---|---|---|
-| `single_rule_single_event` | **2.02 µs** (`2.0180 µs`) | `sigma_bench` (core) |
-| `100_rules_single_event` | **2.41 µs** (`2.4140 µs`) | `sigma_bench` (core) |
-| `1000_rules_single_event` | **10.52 µs** (`10.518 µs`) | `sigma_bench` (core) |
-| `1000_rules_mixed_field_noise_single_event` | **15.47 µs** (`15.466 µs`) | `sigma_bench` (core) |
-| `100_rules_100_events_batch` | **230.42 µs** (`2.30 µs / event`) | `sigma_bench` (core) |
-| `1000_rules_logsource_mismatch` | **1.66 µs** (`1.6619 µs`) | `sigma_bench` (core) |
-| `1000_rules_ac_prefilter_zero_match` | **9.84 µs** (`9.8355 µs`) | `sigma_bench` (core) |
-| `100_regex_rules_single_event` | **4.61 µs** (`4.6083 µs`) | `sigma_bench` (core) |
-| `enrich_event_cow_sigma_keys_borrowed` | **237.38 ns** | Zero-alloc borrowed path |
-| `enrich_event_cow_canonical_keys_owned` | **1.77 µs** (`1.7673 µs`) | Owned canonical mapping |
-| `flatten_ecs_event_30_fields` | **18.10 µs** (`18.096 µs`) | `json_bench` (`--features json`) |
-| `evaluate_json_ecs_event` | **21.22 µs** (`21.217 µs`) | `json_bench` (`--features json`) |
-| `evaluate_preflattened_ecs_event` | **4.57 µs** (`4.5671 µs`, `-6.92%`) | `json_bench` (`--features json`) |
+| `single_rule_single_event` | **1.36 µs** (`1.3627 µs`) | `sigma_bench` (core) |
+| `100_rules_single_event` | **2.12 µs** (`2.1156 µs`) | `sigma_bench` (core) |
+| `1000_rules_single_event` | **10.02 µs** (`10.018 µs`) | `sigma_bench` (core) |
+| `1000_rules_mixed_field_noise_single_event` | **14.86 µs** (`14.859 µs`) | `sigma_bench` (core) |
+| `100_rules_100_events_batch` | **220.32 µs** (`2.20 µs / event`) | `sigma_bench` (core) |
+| `1000_rules_logsource_mismatch` | **1.54 µs** (`1.5412 µs`) | `sigma_bench` (core) |
+| `1000_rules_ac_prefilter_zero_match` | **9.49 µs** (`9.4897 µs`) | `sigma_bench` (core) |
+| `100_regex_rules_single_event` | **4.42 µs** (`4.4180 µs`) | `sigma_bench` (core) |
+| `enrich_event_cow_sigma_keys_borrowed` | **234.31 ns** | Zero-alloc borrowed path |
+| `enrich_event_cow_canonical_keys_owned` | **1.69 µs** (`1.6922 µs`) | Owned canonical mapping |
+| `flatten_ecs_event_30_fields` | **19.81 µs** (`19.812 µs`) | `json_bench` (`--features json`) |
+| `evaluate_json_ecs_event` | **25.76 µs** (`25.759 µs`) | `json_bench` (`--features json`) |
+| `evaluate_preflattened_ecs_event` | **4.57 µs** (`4.5723 µs`) | `json_bench` (`--features json`) |
 
 ### 4b. Corpus Loading, Parity & Allocation Verification
 
-- **Full Windows Corpus (`corpus_report`):** Loaded **2,425 / 2,427 (99.9%)** rules under `RuleLoadLimits::default()` in **311.65 ms** (`driver_load_win_vuln_drivers.yml` exceeded the default `4,096` value limit with `4,432` values; `proc_creation_win_svchost_uncommon_command_line_flags.yml` hit the `1 MiB` regex DFA cap; `RuleLoadLimits::unlimited()` restores 100%).
-- **Process Creation Compile (`test_rsigma`, `1,109` common rules):** `null-sigma` **141.20 ms** vs `rsigma-eval` `276.14 ms` (**1.96× faster**) vs `tau-engine` `462.02 ms` (**3.27× faster**).
-- **Correctness Parity (`cross_check`, `1,109` common × `10,000` events = `11,090,000` evals):** **0 disagreements (`0.0000%`, `4,132` vs `4,132` hits)** vs `sigma-rust` `v0.2.0`; `tau-engine` missed `53` alerts (`4,079` hits) on `Suspicious SYSTEM User Process Creation` (`convert.rs` lowering sequence-of-maps OR lists into `all of` ANDs). `rsigma-eval` `v0.27.0` matched `null-sigma` `20,660 / 20,660` (50k single-core) and `41,320 / 41,320` (100k multi-core).
+- **Full Windows Corpus (`corpus_report`):** Loaded **2,425 / 2,427 (99.9%)** rules under `RuleLoadLimits::default()` in **281.12 ms** (`driver_load_win_vuln_drivers.yml` exceeded `4,096` values with `4,432` values; `proc_creation_win_svchost_uncommon_command_line_flags.yml` hit the `1 MiB` regex DFA cap; `RuleLoadLimits::unlimited()` restores 100%).
+- **Process Creation Compile (`test_rsigma`, `1,109` common rules):** `null-sigma` **144.01 ms** vs `rsigma-eval` `277.29 ms` (**1.93× faster**) vs `tau-engine` `443.55 ms` (**3.08× faster**); `sigma-rust` `96.12 ms` (unindexed).
+- **Correctness Parity (`cross_check`, `1,109` common × `10,000` events = `11,090,000` evals):** **0 disagreements (`0.0000%`, `4,132` vs `4,132` hits)** vs `sigma-rust` `v0.7.0`; `tau-engine` `v1.16.0` missed `53` alerts (`4,079` hits) on `Suspicious SYSTEM User Process Creation` (`convert.rs` lowering sequence-of-maps OR lists into `all of` ANDs). `rsigma-eval` `v0.27.0` matched `null-sigma` `20,660 / 20,660` (`50k` single-core) and `41,320 / 41,320` (`100k` multi-core).
 - **Warmed Hot-Path Allocations (`allocation_tests --features json --release`):** **0 heap allocations (`0` bytes)** across `30,000` warmed evaluations and `10,000` `evaluate_event_into` calls over `1,192` loaded `process_creation` rules (scoped to warmed worker threads on events `<= 48` fields).
 
 ### 4c. Tier A Head-to-Head Summary (`1,109` Common Process Creation & Windows Categories)
 
-| Workload | `null-sigma` | `rsigma-eval` `v0.27.0` | `tau-engine` `v1.16.0` | `sigma-rust` `v0.2.0` | Ratio / Notes |
+| Workload | `null-sigma` | `rsigma-eval` `v0.27.0` | `tau-engine` `v1.16.0` | `sigma-rust` `v0.7.0` | Scope & Ratio (`null-sigma` vs peer) |
 |---|---:|---:|---:|---:|---|
-| **Benign Telemetry (`prof_benign`)** | **26.12 µs** | 21.93 µs | 472.64 µs | 11,244.66 µs | **`18.1×`** vs `tau`, **`430.5×`** vs `sigma-rust` |
-| **Attack Telemetry (`-EncodedCommand`)** | **45.20 µs** | 77.44 µs | 543.84 µs | 13,286.13 µs | **`1.71×`** vs `rsigma-eval`, **`12.0×`** vs `tau` |
-| **10k Mixed Stream (`prof_benign`)** | **34.59 µs** (`28,912 EPS`) | 32.29 µs (`30,973 EPS`) | 458.86 µs (`2,179 EPS`) | 9,918.13 µs (`101 EPS`) | `3,990` hits (`tau` `3,890`; `sigma-rust` 50-ev sample) |
-| **50k Mixed (`test_rsigma`)** | **34.44 µs** (`29,035 EPS`) | 30.65 µs (`32,631 EPS`) | 487.47 µs (`2,051 EPS`) | 10,045.61 µs (`100 EPS`) | Exact `20,660` hit parity with `rsigma-eval` |
-| **64 KiB Linear Scan (`audit_payloads`)** | **270.72 µs** (`230.9 MiB/s`) | 1,395.95 µs | 14,911.24 µs | — (`14,423×` slow) | **`5.17×`** vs `rsigma-eval`, **`55.08×`** vs `tau` |
-| **1 MiB Linear Scan (2,425 vs 2,427 Mega)** | **6,849.45 µs** (`146.0 MiB/s`) | 17,696.47 µs | N/A | N/A | **`2.58×`** vs `rsigma-eval` |
-| **Bypassed 64 KiB Fast Prune** | **1.10 µs** (`912,234 EPS`) | 549.07 µs | — | — | **`500.88×`** vs `rsigma-eval` (O(1) logsource prune) |
-| **Registry (`250` common)** | **7.39 µs** | 18.65 µs | 124.82 µs | 594.26 µs | **`2.52×`** vs `rsigma-eval` |
-| **File (`186` common)** | **4.47 µs** | 7.59 µs | 57.32 µs | 759.60 µs | **`1.70×`** vs `rsigma-eval` |
-| **PowerShell (`210` common)** | **5.65 µs** | 14.76 µs | 63.43 µs | 1,121.64 µs | **`2.61×`** vs `rsigma-eval` |
-| **Network (`38` common)** | **1.45 µs** | **0.25 µs** | 3.15 µs | 21.51 µs | `rsigma-eval` `5.82×` faster here (active `v0.2.0` target) |
-| **4 Physical Cores SMP (100k evals)** | **101,067 EPS** (`3.47×`, `86.7%`) | 98,395 EPS | 6,747 EPS (10k) | — | Ahead of `rsigma-eval` at 4 physical cores |
-| **8 SMT Threads SMP (100k evals)** | **140,442 EPS** (`4.82×`) | 142,869 EPS | 10,008 EPS (10k) | — | Near-tie across Hyper-Threading saturation |
-| **Adversarial Gauntlet (`stress_gauntlet`)** | **52,339 EPS** (`19.11 µs`) 100k | 271.80 µs V2 storm | 1,197.42 µs V2 | 102,799.50 µs V2 | V5 100k RSS delta: **`-0.0391 MB`**; V4 p99: **`40.70 µs`** |
+| **Benign Telemetry (`prof_benign`)** | `27.57 µs` | **`20.48 µs`** | `446.49 µs` | `11,219.00 µs` | `0.74×` vs `rsigma`, **`16.20×`** vs `tau`, **`406.9×`** vs `sigma-rust` |
+| **Attack Telemetry (`-EncodedCommand`, `5` hits)** | **`42.61 µs`** | `83.44 µs` | `514.40 µs` | `15,466.08 µs` | **`1.96×`** vs `rsigma`, **`12.07×`** vs `tau`, **`363.0×`** vs `sigma-rust` |
+| **10k Mixed Stream (`prof_benign`)** | `33.27 µs` (`30,059 EPS`) | **`31.59 µs`** (`31,659 EPS`) | `438.61 µs` (`2,280 EPS`) | `9,943.00 µs` (`101 EPS`) | `3,990` hits (`tau` `3,890`; `sigma-rust` `50`-ev sample/`29` hits) |
+| **50k Mixed (`test_rsigma`)** | `33.54 µs` (`29,817 EPS`) | **`30.24 µs`** (`33,068 EPS`) | `442.45 µs` (`2,260 EPS`) | `9,387.50 µs` (`107 EPS`) | Exact `20,660` hits (`tau` `5k`/`2,018`; `sigma-rust` `200`/`98`) |
+| **Attack Storm (`stress_gauntlet` V2, `20` hits)** | `309.21 µs` (`3,234 EPS`) | **`257.24 µs`** (`3,887 EPS`) | `1,185.49 µs` (`18` hits) | `103,608.94 µs` (`10 EPS`) | `0.83×` vs `rsigma`, **`3.83×`** vs `tau`, **`335.07×`** vs `sigma-rust` |
+| **64 KiB Linear Scan (`audit_payloads`, `1,109`)** | **`277.83 µs`** (`224.96 MiB/s`) | `1,125.75 µs` | `17,788.60 µs` | `3,830,968.50 µs` | **`4.05×`** vs `rsigma`, **`64.03×`** vs `tau`, **`13,789×`** vs `sigma-rust` |
+| **1 MiB Linear Scan (`2,425` vs `2,427` Mega)** | **`8,289.14 µs`** (`120.6 MiB/s`) | `16,555.74 µs` | N/A (unindexed) | N/A (unindexed) | **`2.00×`** vs `rsigma` (default limits skip 2 rules) |
+| **Bypassed 64 KiB Fast Prune (`1,109`)** | **`1.07 µs`** (`934,545 EPS`) | `533.50 µs` | N/A (unindexed) | N/A (unindexed) | **`498.57×`** vs `rsigma` (O(1) logsource/discriminator prune) |
+| **Registry (`250` common / `250` full)** | **`7.34 µs`** | `20.53 µs` | `124.48 µs` | `542.72 µs` | **`2.80×`** vs `rsigma`, **`16.96×`** vs `tau`, **`73.94×`** vs `sigma-rust` |
+| **File (`186` common; full `189`: `4.74` vs `8.56 µs`)** | **`4.15 µs`** | `8.18 µs` | `58.87 µs` | `899.49 µs` | **`1.97×`** vs `rsigma`, **`14.18×`** vs `tau`, **`216.74×`** vs `sigma-rust` |
+| **PowerShell (`210` common; full `211`: `5.45` vs `16.37 µs`)** | **`5.35 µs`** | `16.20 µs` | `63.72 µs` | `1,213.09 µs` | **`3.03×`** vs `rsigma`, **`11.92×`** vs `tau`, **`226.75×`** vs `sigma-rust` |
+| **Network (`38` common; full `51`: `1.68` vs `0.27 µs`)** | `1.56 µs` | **`0.28 µs`** | `2.86 µs` | `13.26 µs` | `5.57×` slower vs `rsigma` (`v0.2.0` target); **`1.83×`** vs `tau` |
+| **4 Physical Cores SMP (`100k` `ns`/`rsigma`; `10k` `tau`)** | `108,464 EPS` | **`114,204 EPS`** | `8,302 EPS` (`10k`) | Unmeasured | `0.95×` vs `rsigma`, **`13.06×`** vs `tau` |
+| **8 SMT Threads SMP (`100k` `ns`/`rsigma`; `10k` `tau`)** | `135,260 EPS` | **`140,925 EPS`** | `10,779 EPS` (`10k`) | Unmeasured | `0.96×` vs `rsigma`, **`12.55×`** vs `tau` |
+| **100k Sustained Memory & 2k Cache (`stress_gauntlet` V4/V5)** | **`56,297 EPS`** (`17.76 µs`) | — (standalone) | — (standalone) | — (standalone) | V5 RSS delta: **`0.0000 MB`** (`233.73 MB`); V4 2k p99: **`39.20 µs`** |
 
 ---
 

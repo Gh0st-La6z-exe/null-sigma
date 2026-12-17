@@ -12,7 +12,7 @@
 |---|---|
 | µs/event (1,000 loop benign) | |
 | µs/event (10,000 mixed) | |
-| Current reference (`2026-12-15` hardened build, Windows i7) | `26.12 µs` benign / `34.59 µs` (`28,912 EPS`) mixed |
+| Current reference (`2026-12-16` sequential `--release`, Windows i7) | `27.57 µs` benign / `33.27 µs` (`30,059 EPS`) 10k mixed |
 
 ## Top frames (self time / total time)
 

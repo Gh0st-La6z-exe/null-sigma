@@ -22,13 +22,13 @@ null-sigma = "0.1"
 
 ## Key Highlights
 
-*(All `[Unreleased]` / post-`v0.1.5` engine metrics below were measured directly on the current hardened `--release` build on Windows 11, Intel Core i7 Kaby Lake 4C/8T, `rustc 1.98.1`, against pinned SigmaHQ commit `53b90df`.)*
+*(All `[Unreleased]` / post-`v0.1.5` engine metrics below were measured sequentially on the pushed `5136fa0` hardened `--release` build on `2026-12-16` [Windows 11 x86_64, Intel Core i7 Kaby Lake 4C/8T, `rustc 1.98.1`, SigmaHQ `53b90df`].)*
 
-- **Single-Core Criterion Microbenchmarks (`sigma_bench` & `json_bench`):** Evaluates `1,000` rules in **10.52 µs** (~95k EPS; **9.84 µs** / >101k EPS zero-match `RuleHotData` / `Bloom256` prefilter [bench ID: `1000_rules_ac_prefilter_zero_match`], **15.47 µs** mixed field noise, **1.66 µs** logsource mismatch), and flattens + evaluates 30-field ECS JSON events in **21.22 µs** (`4.57 µs` preflattened).
-- **Competitive Performance vs. Indexed Peer (`rsigma-eval` v0.27.0) & Chainsaw (`tau-engine` v1.16.0):** Outperforms `rsigma-eval` by **1.71×** on attack telemetry (`45.20 µs` vs `77.44 µs`), **1.70× to 2.61×** across Windows Registry/File/PowerShell rules, **5.17×** on active 64 KiB payload scans (`270.72 µs` / `230.87 MiB/s` vs `1,400.26 µs`), and **500.9×** on bypassed 64 KiB telemetry (`1.10 µs` / `912k EPS` vs `549.07 µs`), while compiling the common rule set **1.96× faster** (`141.20 ms` vs `276.14 ms`). Beats `tau-engine` by **14.2×** on single-core mixed streams (`34.44 µs` vs `487.47 µs`), **14.0×** at 8 threads (`140,442 EPS` vs `10,008 EPS`), and **55.1×** on 64 KiB scans (`14,423×` faster than `sigma-rust` v0.2.0).
-- **8-Thread Concurrency Scaling (`stress_concurrency`):** Scales from **29,130 EPS (1T)** to **55,047 EPS (2T)**, **101,067 EPS (4T, 86.7% physical core efficiency — ahead of `rsigma-eval`'s 98,395 EPS)**, and **140,442 EPS (8T SMT, 4.82× speedup)** across `1,109` common rules.
-- **Bounded Resource Limits & Corpus Coverage (`corpus_report`):** Under `RuleLoadLimits::default()` (`4,096` values/condition, `1 MiB` compiled regex DFA limit), loads **1,192 / 1,193 (99.9%)** Process Creation rules and **2,425 / 2,427 (99.9%)** total Windows rules in **311.65 ms** (exact 2 rejections are rules intentionally exceeding those defaults; callers using `SigmaEngine::with_limits(...)` can raise bounds). In the same `1,193`-rule Process Creation corpus, `tau-engine` v1.16.0 with pre-`v2.18.0` converter logic drops 83 rules (`93.0%`).
-- **Differential Parity (`11,090,000` Evaluations + `50k`/`100k` Peer Parity):** **0 disagreements (0.0000%)** against `sigma-rust` across `11,090,000` checks (`4,132` vs `4,132` hits) and exact parity with `rsigma-eval` across `50k` (`20,660 / 20,660` hits) and `100k` (`41,320 / 41,320` hits) runs, while `tau-engine` v1.16.0 misses alerts on `proc_creation_win_susp_system_user_anomaly.yml` (`53` misses in 11.09M; `489` in historical `v0.1.5` 111M run).
+- **Single-Core Criterion Microbenchmarks (`sigma_bench` & `json_bench`):** Evaluates `1,000` synthetic rules in **10.02 µs** (~99.8k EPS; **9.49 µs** / ~105k EPS zero-match `RuleHotData` / `Bloom256` prefilter [bench ID: `1000_rules_ac_prefilter_zero_match`], **14.86 µs** mixed field noise, **1.54 µs** logsource mismatch), and flattens + evaluates 30-field ECS JSON events in **25.76 µs** (`4.57 µs` preflattened).
+- **Competitive Performance vs. Indexed Peer (`rsigma-eval` `v0.27.0`), Chainsaw (`tau-engine` `v1.16.0`), & `sigma-rust` `v0.7.0`:** Outperforms `rsigma-eval` by **1.96×** on attack telemetry (`42.61 µs` vs `83.44 µs`), **1.97× to 3.03×** across Windows Registry/File/PowerShell common rules, **4.05×** on active 64 KiB payload scans (`277.83 µs` / `224.96 MiB/s` vs `1,125.75 µs`), **2.00×–2.34×** on 256 KiB–1 MiB Windows Mega-Engine scans, and **498.6×** on bypassed 64 KiB telemetry (`1.07 µs` / `935k EPS` vs `533.50 µs`), while compiling the `1,109` common rule set **1.93× faster** (`144.01 ms` vs `277.29 ms`). Outperforms `tau-engine` by **13.19×** on 50k single-core streams (`33.54 µs` vs `442.45 µs`), **12.55×** at 8 threads (`135,260 EPS` [`100k`] vs `10,779 EPS` [`10k`]), and **64.03×** on 64 KiB scans (**13,789×** faster than `sigma-rust` `v0.7.0`).
+- **8-Thread Concurrency Scaling (`stress_concurrency`):** Scales from **23,757 EPS (1T)** to **55,142 EPS (2T)**, **108,464 EPS (4T)**, and **135,260 EPS (8T SMT, `5.69×` scaling)** over `100,000` evaluations on `1,109` common rules (vs `rsigma-eval` `140,925 EPS`, `tau-engine` `10,779 EPS` on `10k`).
+- **Bounded Resource Limits & Corpus Coverage (`corpus_report`):** Under `RuleLoadLimits::default()` (`4,096` values/condition, `1 MiB` compiled regex DFA limit), loads **1,192 / 1,193 (99.9%)** Process Creation rules and **2,425 / 2,427 (99.9%)** total Windows rules in **281.12 ms** (exact 2 rejections are rules intentionally exceeding those defaults; callers using `SigmaEngine::with_limits(...)` can raise bounds). In the same `1,193`-rule Process Creation corpus, `tau-engine` `v1.16.0` with pre-`v2.18.0` converter logic drops 83 rules (`93.0%`).
+- **Differential Parity (`11,090,000` Evaluations + `50k`/`100k` Peer Parity):** **0 disagreements (0.0000%)** against `sigma-rust` `v0.7.0` across `11,090,000` checks (`4,132` vs `4,132` hits) and exact parity with `rsigma-eval` across `50k` (`20,660 / 20,660` hits) and `100k` (`41,320 / 41,320` hits) runs, while `tau-engine` `v1.16.0` misses alerts on `proc_creation_win_susp_system_user_anomaly.yml` (`53` misses in 11.09M; `489` in historical `v0.1.5` 111M run).
 - **Historical `v0.1.5` Enterprise Soak Runs (`titan_gauntlet`, `stress_soak`):** Prior to the current `[Unreleased]` hardening pass, `v0.1.5` completed **50,000,000 events** across 8 SMT threads (`490.07 s`, **102,027 EPS**, `+4.70 MB` RSS delta) and a **10,000,000-event** single-thread soak (`360 s`, `27,732 EPS`, `0.45 MB` RSS drift). See [`EMPIRICAL_PROOF.md`](EMPIRICAL_PROOF.md) for which numbers belong to the current hardened build vs. `v0.1.5` soaks.
 - **Scoped Zero Hot-Path Heap Allocations:** Verified in `--release` via a custom counting `#[global_allocator]` integration test asserting strictly **0 heap allocations and 0 bytes allocated** across 30,000 evaluations and 10,000 corpus `evaluate_event_into` calls on warmed workloads up to 48 inline stack fields (`STACK_VALUES_CAPACITY = 48`). Overflow fields spill to a heap vector with bounded thread-local scratchpad retention (`MAX_SCRATCH_POOL_RETAIN = 64`).
 - **Zero `unsafe` Code in Published Core Crate:** Enforced at the `null-sigma` library crate root via `#![forbid(unsafe_code)]` with zero C/FFI dependencies (`unsafe` exists strictly in non-published integration test `GlobalAlloc` tracking and Windows benchmark harness RSS telemetry).
@@ -193,7 +193,7 @@ On the evaluation hot path, allocating per-event `HashMap`, `Vec`, or lowercase 
 
 ## Head-to-Head Benchmarks
 
-The benchmark suite in [`harness/`](harness/) compares `null-sigma` (`[Unreleased]` post-hardening), `rsigma-eval` `v0.27.0`, `tau-engine` `v1.16.0` (with Chainsaw's pre-`v2.18.0` converter ported in [`harness/src/convert.rs`](harness/src/convert.rs)), and `sigma-rust` `v0.2.0` on pinned SigmaHQ rules (`53b90df`).
+The benchmark suite in [`harness/`](harness/) compares `null-sigma` (`[Unreleased]` post-hardening), `rsigma-eval` `v0.27.0`, `tau-engine` `v1.16.0` (with Chainsaw's pre-`v2.18.0` converter ported in [`harness/src/convert.rs`](harness/src/convert.rs)), and `sigma-rust` `v0.7.0` on pinned SigmaHQ rules (`53b90df`).
 
 ```bash
 # Clone the official SigmaHQ rules corpus (pin 53b90df for exact match)
@@ -203,43 +203,42 @@ git clone --depth 1 https://github.com/SigmaHQ/sigma.git corpus/sigmahq
 cd harness && cargo run --release --bin cross_check -- ../corpus/sigmahq/rules/windows/process_creation 10000
 ```
 
-### Differential Correctness & Coverage (11,090,000 Evaluations — Current Build)
+### Differential Correctness & Coverage (11,090,000 Evaluations — `2026-12-16` Run)
 
 Evaluated across `10,000` generated events (`seed 42`) against all `1,109` common rules (`11,090,000` rule×event checks):
 
 | Engine | Rules Loaded (`process_creation`) | Corpus Coverage | Disagreements vs `null-sigma` | Bulk Compile Time (`1,109` common) |
 |---|:---:|:---:|:---:|:---:|
-| **`null-sigma` (default limits)** | **1,192 / 1,193** | **99.9%** (1 rule hits `1 MiB` DFA cap)* | **0 (0.0000%)** [4,132 vs 4,132 hits] | **141.20 ms** |
-| `rsigma-eval` `v0.27.0` | 1,193 / 1,193 | 100.0% | **0** on 50k (`20,660`) & 100k (`41,320`) | 276.14 ms |
-| `tau-engine` `v1.16.0` (pre-v2.18 conv.) | 1,110 / 1,193 | 93.0% (rejects 83 rules)** | 53 (0.0005%) [4,079 vs 4,132 hits]*** | 462.02 ms |
-| `sigma-rust` `v0.2.0` | 1,192 / 1,193 | 99.9% (rejects 1 rule) | **0 (0.0000%)** [4,132 vs 4,132 hits] | 95.04 ms (unindexed) |
+| **`null-sigma` (default limits)** | **1,192 / 1,193** | **99.9%** (1 rule hits `1 MiB` DFA cap)* | **0 (0.0000%)** [`4,132` vs `4,132` hits] | **144.01 ms** |
+| `rsigma-eval` `v0.27.0` | 1,193 / 1,193 | 100.0% | **0** on `50k` (`20,660`) & `100k` (`41,320`) | 277.29 ms |
+| `tau-engine` `v1.16.0` (pre-v2.18 conv.) | 1,110 / 1,193 | 93.0% (rejects 83 rules)** | `53` (`0.0005%`) [`4,079` vs `4,132` hits]*** | 443.55 ms |
+| `sigma-rust` `v0.7.0` | 1,192 / 1,193 | 99.9% (rejects 1 rule) | **0 (0.0000%)** [`4,132` vs `4,132` hits] | 96.12 ms (unindexed) |
 
-*\* Under `RuleLoadLimits::default()`, `proc_creation_win_svchost_uncommon_command_line_flags.yml` is rejected cleanly because its compiled regex DFA reaches the `1 MiB` `MAX_REGEX_SIZE_LIMIT` guard (similarly across all 2,427 Windows rules, `2,425 / 2,427` load by default and `driver_load_win_vuln_drivers.yml` exceeds the `4,096`-value condition cap; callers with trusted corpora can raise limits via `SigmaEngine::with_limits`).*  
-*\*\* Peer note: `harness/src/convert.rs` tracks a pre-`v2.18.0` port of Chainsaw's converter + `tau-engine 1.16.0`; upstream `WithSecureOpenSource/chainsaw v2.18.0`/`v2.18.1` shipped PR `#251` on 2026-11-15 with `windash` permutations, `|i` flag support, and `all of <prefix>*` expansion fixes (`tau-engine 1.16.1`).*  
+*\* Under `RuleLoadLimits::default()`, `proc_creation_win_svchost_uncommon_command_line_flags.yml` is rejected cleanly because its compiled regex DFA reaches the `1 MiB` `MAX_REGEX_SIZE_LIMIT` guard (similarly across all `2,427` Windows rules, `2,425 / 2,427` load by default in `281.12 ms` and `driver_load_win_vuln_drivers.yml` exceeds the `4,096`-value condition cap; callers with trusted corpora can raise limits via `SigmaEngine::with_limits`).*  
+*\*\* Peer note: `harness/src/convert.rs` tracks a pre-`v2.18.0` port of Chainsaw's converter + `tau-engine 1.16.0`; upstream `WithSecureOpenSource/chainsaw v2.18.0`/`v2.18.1` shipped PR `#251` on `2026-11-15` with `windash` permutations, `|i` flag support, and `all of <prefix>*` expansion fixes (`tau-engine 1.16.1`).*  
 *\*\*\* All 53 disagreements in `11.09M` (and `489` in historical `v0.1.5` `111M`) isolate to `proc_creation_win_susp_system_user_anomaly.yml` (`selection_special` mapping sequence flattened as AND under `all of selection*`).*
 
 `null-sigma` natively implements all 19 Sigma modifiers below, keyless identifiers, and multi-document YAML without an external rule converter.
 
-### Matcher Latency & Throughput (Single-Core Head-to-Head — Current Build)
+### Matcher Latency & Throughput (Head-to-Head — `2026-12-16` Sequential Release Run)
 
-Measured synchronously in `--release` (`rustc 1.98.1`, Intel Core i7 Kaby Lake 4C/8T, Windows 11) over `1,109` common SigmaHQ `process_creation` rules:
+Measured sequentially in `--release` (`rustc 1.98.1`, Intel Core i7 Kaby Lake 4C/8T, Windows 11) over `1,109` common SigmaHQ `process_creation` rules (exact per-cell event counts noted where peers are sampled/scaled):
 
-| Workload | `null-sigma` (current) | `rsigma-eval` v0.27.0 | `tau-engine` v1.16.0 | `sigma-rust` v0.2.0 | Measured Comparison |
+| Workload | `null-sigma` (current) | `rsigma-eval` `v0.27.0` | `tau-engine` `v1.16.0` | `sigma-rust` `v0.7.0` | Measured Comparison (`null-sigma` vs peer) |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Benign Telemetry (`chrome.exe`, `prof_benign`)** | 26.12 µs (38,285 EPS) | **21.93 µs** (45,600 EPS) | 472.64 µs (2,116 EPS) | 11,244.66 µs (89 EPS) | `0.84×` vs rsigma; **`18.1×` vs tau**, **`430×` vs sigma-rust** |
-| **Attack Telemetry (5 hits, `prof_benign`)** | **45.20 µs** (22,124 EPS) | 77.44 µs (12,913 EPS) | 543.84 µs (1,839 EPS) | 13,286.13 µs (75 EPS) | **`1.71×` vs rsigma**, **`12.0×` vs tau**, **`294×` vs sigma-rust** |
-| **Mixed Stream (10k evals, `prof_benign`)** | 34.59 µs (28,912 EPS) | **32.29 µs** (30,973 EPS) | 458.86 µs (2,179 EPS) | 9,918.13 µs (101 EPS)* | `0.93×` vs rsigma (exact 3,990 parity); **`13.3×` vs tau** (tau missed 100) |
-| **Single-Core 50k Mixed (`test_rsigma`)** | 34.44 µs (29,035 EPS) | **30.65 µs** (32,631 EPS) | 487.47 µs (2,051 EPS) | 10,045.61 µs (100 EPS)* | `0.89×` vs rsigma (exact 20,660 parity); **`14.15×` vs tau** |
-| **Linear Scan (64 KiB Payload, `audit_payloads`)** | **270.72 µs** (230.87 MiB/s) | 1,400.26 µs (44.63 MiB/s) | 14,910.96 µs (4.19 MiB/s) | 3,904,662.20 µs (0.02 MiB/s) | **`5.17×` vs rsigma**, **`55.08×` vs tau**, **`14,423×` vs sigma-rust** |
-| **Bypassed Rejection (64 KiB, `audit_payloads`)** | **1.10 µs** (912,234 EPS) | 549.07 µs (1,821 EPS) | N/A (unindexed) | N/A (unindexed) | **`500.88×` faster than `rsigma-eval`** |
+| **Benign Telemetry (`chrome.exe`, `prof_benign`)** | `27.57 µs` (`36,271 EPS`) | **`20.48 µs`** (`48,828 EPS`) | `446.49 µs` (`2,240 EPS`) | `11,219.00 µs` (`89 EPS`) | `0.74×` vs rsigma; **`16.20×` vs tau**, **`406.9×` vs sigma-rust** |
+| **Attack Telemetry (`5` hits, `prof_benign`)** | **`42.61 µs`** (`23,469 EPS`) | `83.44 µs` (`11,985 EPS`) | `514.40 µs` (`1,944 EPS`) | `15,466.08 µs` (`65 EPS`) | **`1.96×` vs rsigma**, **`12.07×` vs tau**, **`363.0×` vs sigma-rust** |
+| **Mixed Stream (`10k` `prof_benign`)** | `33.27 µs` (`30,059 EPS`, `3,990` hits) | **`31.59 µs`** (`31,659 EPS`, `3,990` hits) | `438.61 µs` (`2,280 EPS`, `3,890` hits) | `9,943.00 µs` (`101 EPS`, `50` ev / `29` hits) | `0.95×` vs rsigma; **`13.18×` vs tau**, **`298.9×` vs sigma-rust** |
+| **Single-Core `50k` Mixed (`test_rsigma`)** | `33.54 µs` (`29,817 EPS`, `20,660` hits) | **`30.24 µs`** (`33,068 EPS`, `20,660` hits) | `442.45 µs` (`2,260 EPS`, `5k` / `2,018`) | `9,387.50 µs` (`107 EPS`, `200` / `98`) | `0.90×` vs rsigma; **`13.19×` vs tau**, **`279.91×` vs sigma-rust** |
+| **Linear Scan (`64 KiB`, `audit_payloads`)** | **`277.83 µs`** (`224.96 MiB/s`) | `1,125.75 µs` (`55.52 MiB/s`) | `17,788.60 µs` (`3.51 MiB/s`) | `3,830,968.50 µs` (`0.02 MiB/s`) | **`4.05×` vs rsigma**, **`64.03×` vs tau**, **`13,789×` vs sigma-rust** |
+| **Bypassed Rejection (`64 KiB`, `audit_payloads`)** | **`1.07 µs`** (`934,545 EPS`) | `533.50 µs` (`1,874 EPS`) | N/A (unindexed) | N/A (unindexed) | **`498.57×` faster than `rsigma-eval`** |
+| **8-Thread SMP (`stress_concurrency`)** | `135,260 EPS` (`100k`, `41,320` hits) | **`140,925 EPS`** (`100k`, `41,320` hits) | `10,779 EPS` (`10k`, `4,079` hits) | Unmeasured | `0.96×` vs rsigma; **`12.55×` vs tau** |
 
-*\* In `prof_benign`, `sigma-rust` is sampled over 50 events (29 hits); in `test_rsigma`, `sigma-rust` is sampled over 200 events (98 hits).*
-
-*For complete verifiable terminal outputs (current build + historical `v0.1.5` soak runs), hardware specs, and multi-category results (`Registry`, `File`, `Network/DNS`, `PowerShell`), see [`EMPIRICAL_PROOF.md`](EMPIRICAL_PROOF.md).*
+*For complete verbatim outputs (multi-category Registry/File/Network/PowerShell `common` vs `100%` full rules, 256 KiB–1 MiB Windows Mega-Engine scans, `stress_gauntlet` V1–V5, hardware specs, and historical `v0.1.5` long soaks), see [`EMPIRICAL_PROOF.md`](EMPIRICAL_PROOF.md).*
 
 ### Tier B End-to-End CLI Performance (Historical `2026-07-13`, Apple M4, 100k Events)
 
-Dated `hyperfine` measurement across `100,000` JSONL events on Apple M4 comparing end-to-end count-only harness wall clock (`null_sigma_run`) against Hayabusa `3.9.0` and Chainsaw `2.13.1` (`2026-07-13`; for Linux `null-sigma-cli` alert-emitting `hyperfine` benchmarks, see [`PERFORMANCE.md §11.12`](PERFORMANCE.md#1112-tier-b-product--null-sigma-cli-hyperfine--harness-tier-b)):
+Dated `hyperfine` measurement on **Apple M4 (macOS arm64)** measuring full end-to-end JSONL file read, parse, flatten, and evaluation via `null_sigma_run` against Hayabusa `3.9.0` and Chainsaw `2.13.1` (`2026-07-13`; Tier B includes JSON ingest/serialization on different hardware from the Windows `2026-12-16` Tier A matcher table above — see [`PERFORMANCE.md §11.12`](PERFORMANCE.md#1112-tier-b-product--null-sigma-cli-hyperfine--harness-tier-b) for Linux `null-sigma-cli` alert-emitting benchmarks):
 
 ![Tier B CLI End-to-End Latency: 100,000 JSONL process_creation events](assets/tier_b.svg)
 

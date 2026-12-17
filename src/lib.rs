@@ -2,10 +2,11 @@
 //!
 //! Parse Sigma rules from YAML once, compile them into an optimised internal
 //! representation, then evaluate streams of security events against the full
-//! rule set (see `PERFORMANCE.md` and `EMPIRICAL_PROOF.md` for measured baselines
-//! on synthetic microbenchmarks and real `SigmaHQ` rules — single-core `~95k EPS`
-//! on 1,000 synthetic rules, `~29k–38k EPS` single-core and `140,442 EPS` across
-//! 8 SMT threads over `1,109` common `SigmaHQ` `process_creation` rules).
+//! rule set (see `PERFORMANCE.md` and `EMPIRICAL_PROOF.md` for `2026-12-16`
+//! baselines on `rustc 1.98.1`, Windows 11, Intel Core i7 Kaby Lake 4C/8T:
+//! `~100k EPS` on 1,000 synthetic rules [`10.02 µs`], `~30k–36k EPS`
+//! single-core [`27.57–33.54 µs`] and `135,260 EPS` across 8 SMT threads over
+//! `1,109` common `SigmaHQ` `process_creation` rules).
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 //!

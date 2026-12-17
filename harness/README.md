@@ -48,7 +48,7 @@ cd harness
 cargo run --release --bin cross_check -- ../corpus/sigmahq/rules/windows/process_creation 10000
 ```
 
-Verified result (`2026-12-15`, `11,090,000` evaluations, SigmaHQ `53b90df`):
+Verified result (`2026-12-16`, `11,090,000` evaluations, SigmaHQ `53b90df`):
 
 | Pair | Disagreements | Notes | Rate |
 |---|---|---|---|
@@ -59,18 +59,18 @@ Verified result (`2026-12-15`, `11,090,000` evaluations, SigmaHQ `53b90df`):
 The 53 misses are all on `Suspicious SYSTEM User Process Creation` (`proc_creation_win_susp_system_user_anomaly.yml`),
 where Chainsaw's `convert.rs` lowers a YAML sequence-of-maps OR list into `all of` AND conjunctions.
 
-Load compatibility (`windows/process_creation`, `1,193` files; `test_rsigma` / `cross_check`, `2026-12-15`):
+Load compatibility (`windows/process_creation`, `1,193` files; `test_rsigma` / `cross_check`, `2026-12-16`):
 
 | Engine | Loaded | Coverage | Compile Time (`1,109` common) |
 |---|:---:|:---:|---:|
-| **`null-sigma`** (default limits) | **1,192 / 1,193*** | **99.9%** | **141.20 ms** |
-| `rsigma-eval` `v0.27.0` | **1,193 / 1,193** | **100.0%** | 276.14 ms (`1.96×` slower) |
-| `sigma-rust` `v0.2.0` | 1,192 / 1,193 | 99.9% (1 error) | — |
-| `tau-engine` (Chainsaw) | 1,110 / 1,193 | 93.0% (rejects 83) | 462.02 ms (`3.27×` slower) |
+| **`null-sigma`** (default limits) | **1,192 / 1,193*** | **99.9%** | **144.01 ms** |
+| `rsigma-eval` `v0.27.0` | **1,193 / 1,193** | **100.0%** | 277.29 ms (`1.93×` slower) |
+| `sigma-rust` `v0.7.0` | 1,192 / 1,193 | 99.9% (1 error) | 96.12 ms (unindexed) |
+| `tau-engine` `v1.16.0` (Chainsaw) | 1,110 / 1,193 | 93.0% (rejects 83) | 443.55 ms (`3.08×` slower) |
 
-*\*Note: Under default `RuleLoadLimits` (`max_regex_dfa_size = 1 MiB`), `null-sigma` rejects 1 oversized regex rule (`proc_creation_win_svchost_uncommon_command_line_flags.yml`). Across all `2,427` Windows rules, `2,425 / 2,427` (`99.9%`) load in `311.65 ms` under default limits (`RuleLoadLimits::unlimited()` loads `100%`).*
+*\*Note: Under default `RuleLoadLimits` (`max_regex_size_limit = 1 MiB`), `null-sigma` rejects 1 oversized regex rule (`proc_creation_win_svchost_uncommon_command_line_flags.yml`). Across all `2,427` Windows rules, `2,425 / 2,427` (`99.9%`) load in `281.12 ms` under default limits (`RuleLoadLimits::unlimited()` loads `100%`).*
 
-## Tier A — Matcher Benchmarks & Diagnostics (Release, `2026-12-15`)
+## Tier A — Matcher Benchmarks & Diagnostics (Release, `2026-12-16`)
 
 Matcher-level binaries time pre-built native event representations without CLI JSON I/O:
 
@@ -84,25 +84,25 @@ cargo run --release --bin test_rsigma -- ../corpus/sigmahq/rules/windows/process
 Verified Windows x86_64 (`rustc 1.98.1`, `--release`, `1,109` common `process_creation` rules):
 
 - **`prof_benign`:**
-  - Benign `chrome.exe`: **`26.12 µs / event`** (`rsigma-eval` `21.93 µs`, `tau-engine` `472.64 µs`, `sigma-rust` `11,244.66 µs`)
-  - Attack (`-EncodedCommand`): **`45.20 µs / event`** (`rsigma-eval` `77.44 µs`, `tau-engine` `543.84 µs`, `sigma-rust` `13,286.13 µs`)
-  - 10k mixed stream (`3,990` hits): **`34.59 µs / event`** (**`28,912 EPS`**; `rsigma-eval` `32.29 µs` / `30,973 EPS`, `tau-engine` `458.86 µs` / `2,179 EPS` [`3,890` hits], `sigma-rust` `9,918.13 µs` / `101 EPS`)
-- **`test_rsigma` (50k mixed events, `20,660` hits):** **`34.44 µs / event`** (**`29,035 EPS`**) vs `rsigma-eval` `30.65 µs` (**`32,631 EPS`**) vs `tau-engine` `487.47 µs` (`2,051 EPS`) vs `sigma-rust` `10,045.61 µs` (`100 EPS`)
-- **`audit_payloads` (16–64 KiB & 256–1,024 KiB linear scan):** `174.45–230.87 MiB/s` (`4.12×–5.17×` faster than `rsigma-eval`); **`1.10 µs`** (**`912,234 EPS`**, `500.88×` faster than `rsigma-eval`) on bypassed 64 KiB payloads
+  - Benign `chrome.exe`: **`27.57 µs / event`** (`rsigma-eval` `20.48 µs`, `tau-engine` `446.49 µs`, `sigma-rust` `11,219.00 µs`)
+  - Attack (`-EncodedCommand`, `5` hits): **`42.61 µs / event`** (`rsigma-eval` `83.44 µs`, `tau-engine` `514.40 µs`, `sigma-rust` `15,466.08 µs`)
+  - 10k mixed stream (`3,990` hits): **`33.27 µs / event`** (**`30,059 EPS`**; `rsigma-eval` `31.59 µs` / `31,659 EPS`, `tau-engine` `438.61 µs` / `2,280 EPS` [`3,890` hits], `sigma-rust` `9,943.00 µs` / `101 EPS` [`50`-event sample, `29` hits])
+- **`test_rsigma` (50k mixed events, `20,660` hits):** **`33.54 µs / event`** (**`29,817 EPS`**) vs `rsigma-eval` `30.24 µs` (**`33,068 EPS`**) vs `tau-engine` `442.45 µs` (`2,260 EPS`, `5k` scale) vs `sigma-rust` `9,387.50 µs` (`107 EPS`, `200`-event sample)
+- **`audit_payloads` (64 KiB & 1,024 KiB linear scan):** `224.96 MiB/s` at `64 KiB` (`4.05×` vs `rsigma-eval`, `64.03×` vs `tau-engine`, `13,789.03×` vs `sigma-rust`); **`1.07 µs`** (**`934,545 EPS`**, `498.57×` faster than `rsigma-eval`) on bypassed 64 KiB payloads
 
 Interactive HTML report: `harness/target/criterion/report/index.html`
 
 ## Active Benchmark & Diagnostic Binaries (`src/bin/`)
 
-| Binary | Target / Scenario | Key Verified Metric (`2026-12-15` unless noted) |
+| Binary | Target / Scenario | Key Verified Metric (`2026-12-16` unless noted) |
 |---|---|---|
-| `test_rsigma` | Head-to-head vs `rsigma-eval` (50k events) | `29,035 EPS` (`34.44 µs`), `141.20 ms` compile (`1.96×` faster) |
-| `audit_payloads` | Linear byte scan (16–64 KiB, 256K–1M Mega) | `174–231 MiB/s` active scan (`5.17×` @ 64K); `1.10 µs` fast prune |
-| `stress_concurrency` | SMP scaling sweep (100k events, `1..8` threads) | `140,442 EPS` on 8 SMT threads (`4.82×` vs 1T `29,130 EPS`) |
-| `stress_gauntlet` | Adversarial gauntlet (ReDoS, storm, 2k cache, 100k soak) | `257.60 µs` 64K (`5.61×` vs rsigma), `52,339 EPS` 100k (`-0.0391 MB` delta) |
-| `cross_category` | Windows Registry, File, Network, PowerShell | `1.70×–2.61×` faster than `rsigma-eval` (Reg/File/PS); Net `1.45 µs` vs `0.25 µs` |
-| `cross_check` | 11.09M-eval differential parity gate | Exact `0` disagreements (`0.0000%`) vs `sigma-rust` (`4,132` hits) |
-| `prof_benign` | Tight-loop benign / attack / 10k mixed | `26.12 µs` benign, `45.20 µs` attack, `34.59 µs` (`28,912 EPS`) mixed |
+| `test_rsigma` | Head-to-head vs `rsigma-eval` (50k events) | `29,817 EPS` (`33.54 µs`), `144.01 ms` compile (`1.93×` faster) |
+| `audit_payloads` | Linear byte scan (16–64 KiB, 256K–1M Mega) | `183–225 MiB/s` (`4.05×` @ 64K); `121–141 MiB/s` Mega (`2.00–2.34×`); `1.07 µs` fast prune |
+| `stress_concurrency` | SMP scaling sweep (100k `ns`/`rsigma`; 10k `tau`) | `135,260 EPS` on 8T vs `rsigma` `140,925 EPS` & `tau` `10,779 EPS` |
+| `stress_gauntlet` | Adversarial gauntlet (V1 64K, V2 storm, V4 2k, V5 100k) | `281.08 µs` V1 (`3.65×`), `309.21 µs` V2, `18.08 µs` V4, `56,297 EPS` V5 (`0.0000 MB` delta) |
+| `cross_category` | Windows Registry, File, Network, PowerShell | `1.97×–3.03×` faster than `rsigma-eval` (Reg/File/PS common); Net `1.56 µs` vs `0.28 µs` |
+| `cross_check` | 11.09M-eval differential parity gate | Exact `0` disagreements (`0.0000%`) vs `sigma-rust` `v0.7.0` (`4,132` hits) |
+| `prof_benign` | Tight-loop benign / attack / 10k mixed | `27.57 µs` benign, `42.61 µs` attack (`1.96×`), `33.27 µs` (`30,059 EPS`) mixed |
 | `titan_gauntlet` | Historical `v0.1.5` 50M-event 8T soak (`2026-11-22`) | `102,027` sustained EPS, `490.07 s` (not re-run post-hardening) |
 | `stress_soak` | Historical `v0.1.5` 10M-event 1T soak (`2026-11-22`) | `27,732 EPS` (`360 s`), `+0.45 MB` RSS (not re-run post-hardening) |
 | `audit_front1` | Discriminator & unconstrained accounting | Hard Logsource Partition validation |
