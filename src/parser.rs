@@ -281,6 +281,7 @@ fn split_yaml_documents(yaml: &str) -> Vec<&str> {
     let mut block_parent_indent: Option<usize> = None;
     let mut in_single_quote = false;
     let mut in_double_quote = false;
+    let mut next_line_expects_scalar = true;
 
     let mut line_start = 0usize;
     let bytes = yaml.as_bytes();
@@ -310,6 +311,7 @@ fn split_yaml_documents(yaml: &str) -> Vec<&str> {
                     continue;
                 }
                 block_parent_indent = None;
+                next_line_expects_scalar = true;
             }
 
             if is_yaml_doc_marker(line, "---") {
@@ -317,6 +319,7 @@ fn split_yaml_documents(yaml: &str) -> Vec<&str> {
                     docs.push(&yaml[doc_start..line_start]);
                 }
                 doc_start = line_start;
+                next_line_expects_scalar = true;
                 if line_end == bytes.len() {
                     break;
                 }
@@ -333,6 +336,7 @@ fn split_yaml_documents(yaml: &str) -> Vec<&str> {
                 } else {
                     bytes.len()
                 };
+                next_line_expects_scalar = true;
                 if line_end == bytes.len() {
                     break;
                 }
@@ -341,7 +345,12 @@ fn split_yaml_documents(yaml: &str) -> Vec<&str> {
             }
         }
 
-        let opens_block = scan_yaml_line_state(line, &mut in_single_quote, &mut in_double_quote);
+        let opens_block = scan_yaml_line_state(
+            line,
+            &mut in_single_quote,
+            &mut in_double_quote,
+            &mut next_line_expects_scalar,
+        );
         if !in_single_quote && !in_double_quote {
             block_parent_indent = opens_block;
         }
@@ -363,64 +372,136 @@ fn is_yaml_doc_marker(line: &str, marker: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
-/// Update quote state across `line` and return `Some(parent_indent)` when an
-/// unquoted YAML block scalar (`|` or `>`) starts at the end of this line.
+/// Advance one character inside a single- or double-quoted scalar if active.
+/// Returns `Some((next_index, closed_quote))` when consumed inside a quote.
+fn step_quoted_byte(
+    bytes: &[u8],
+    i: usize,
+    in_single_quote: &mut bool,
+    in_double_quote: &mut bool,
+) -> Option<(usize, bool)> {
+    let b = bytes[i];
+    if *in_single_quote {
+        if b == b'\'' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                return Some((i + 2, false));
+            }
+            *in_single_quote = false;
+            return Some((i + 1, true));
+        }
+        return Some((i + 1, false));
+    }
+    if *in_double_quote {
+        if b == b'\\' {
+            return Some((i + 2, false));
+        }
+        if b == b'"' {
+            *in_double_quote = false;
+            return Some((i + 1, true));
+        }
+        return Some((i + 1, false));
+    }
+    None
+}
+
+/// Update quote/scalar state across `line` and return `Some(parent_indent)` when
+/// an unquoted YAML block scalar (`|` or `>`) starts at the end of this line.
+/// Plain-scalar apostrophes/quotes (e.g. `description: attacker's tool`) only open
+/// quoted scalars when positioned at the start of a YAML scalar token slot.
 fn scan_yaml_line_state(
     line: &str,
     in_single_quote: &mut bool,
     in_double_quote: &mut bool,
+    expects_scalar: &mut bool,
 ) -> Option<usize> {
     let bytes = line.as_bytes();
-    let mut i = 0usize;
-    let mut comment_start: Option<usize> = None;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if *in_single_quote {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                *in_single_quote = false;
-            }
-            i += 1;
-        } else if *in_double_quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                *in_double_quote = false;
-            }
-            i += 1;
-        } else {
-            match b {
-                b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => {
-                    comment_start = Some(i);
-                    break;
-                }
-                b'\'' => *in_single_quote = true,
-                b'"' => *in_double_quote = true,
-                _ => {}
-            }
-            i += 1;
-        }
+    let leading_indent = bytes
+        .iter()
+        .take_while(|&&b| b == b' ' || b == b'\t')
+        .count();
+    let after_indent = line[leading_indent..].trim_start();
+    if after_indent.is_empty() || after_indent.starts_with('#') {
+        return None;
     }
 
+    let mut i = 0usize;
+    let mut comment_start: Option<usize> = None;
+    let mut flow_depth = 0usize;
+    let mut seen_mapping_colon = false;
+    let mut expect_here = *expects_scalar || leading_indent == 0;
+    let mut line_starts_at_slot = *expects_scalar;
+
+    while i < bytes.len() {
+        if let Some((next_i, closed)) = step_quoted_byte(bytes, i, in_single_quote, in_double_quote)
+        {
+            if closed {
+                expect_here = false;
+            }
+            i = next_i;
+            continue;
+        }
+        match bytes[i] {
+            b' ' | b'\t' => {}
+            b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => {
+                comment_start = Some(i);
+                break;
+            }
+            b'\'' if expect_here || (line_starts_at_slot && i == leading_indent) => {
+                *in_single_quote = true;
+                expect_here = false;
+                line_starts_at_slot = false;
+            }
+            b'"' if expect_here || (line_starts_at_slot && i == leading_indent) => {
+                *in_double_quote = true;
+                expect_here = false;
+                line_starts_at_slot = false;
+            }
+            b'[' | b'{' if expect_here || flow_depth > 0 || !seen_mapping_colon => {
+                flow_depth += 1;
+                expect_here = true;
+                line_starts_at_slot = false;
+            }
+            b']' | b'}' if flow_depth > 0 => {
+                flow_depth -= 1;
+                expect_here = false;
+            }
+            b',' if flow_depth > 0 => expect_here = true,
+            b'-' if (i == leading_indent || expect_here)
+                && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t')) =>
+            {
+                expect_here = true;
+                line_starts_at_slot = false;
+            }
+            b':' if (!seen_mapping_colon || flow_depth > 0)
+                && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t')) =>
+            {
+                seen_mapping_colon = true;
+                expect_here = true;
+                line_starts_at_slot = false;
+            }
+            _ => {
+                expect_here = false;
+                line_starts_at_slot = false;
+            }
+        }
+        i += 1;
+    }
+
+    *expects_scalar = expect_here;
     if *in_single_quote || *in_double_quote {
         return None;
     }
 
     let code = comment_start.map_or(line, |idx| &line[..idx]);
+    extract_block_scalar_indent(code, expects_scalar)
+}
+
+fn extract_block_scalar_indent(code: &str, expects_scalar: &mut bool) -> Option<usize> {
     let indent = code.bytes().take_while(|&b| b == b' ').count();
     let trimmed = code.trim();
     if trimmed.is_empty() {
         return None;
     }
-
-    // Extract the scalar token after a mapping colon (`key: |`), sequence
-    // dash (`- |`), or standalone root scalar (`|`).
     let indicator = if let Some(after_colon) = find_last_unquoted_colon_value(trimmed) {
         after_colon.trim()
     } else if let Some(after_dash) = trimmed.strip_prefix('-') {
@@ -434,6 +515,7 @@ fn scan_yaml_line_state(
     };
 
     if is_block_scalar_indicator(indicator) {
+        *expects_scalar = true;
         Some(indent)
     } else {
         None
@@ -444,35 +526,36 @@ fn find_last_unquoted_colon_value(s: &str) -> Option<&str> {
     let bytes = s.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut expect_scalar = true;
+    let mut seen_colon = false;
     let mut last_colon: Option<usize> = None;
     let mut i = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
+        if let Some((next_i, _)) = step_quoted_byte(bytes, i, &mut in_single, &mut in_double) {
+            i = next_i;
+            continue;
+        }
+        match bytes[i] {
+            b' ' | b'\t' => {}
+            b'\'' if expect_scalar => {
+                in_single = true;
+                expect_scalar = false;
             }
-        } else if in_double {
-            if b == b'\\' {
-                i += 2;
-                continue;
+            b'"' if expect_scalar => {
+                in_double = true;
+                expect_scalar = false;
             }
-            if b == b'"' {
-                in_double = false;
+            b'-' if i == 0 && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t')) => {
+                expect_scalar = true;
             }
-        } else {
-            match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
-                b':' if i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t') => {
-                    last_colon = Some(i);
-                }
-                _ => {}
+            b':' if !seen_colon
+                && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t')) =>
+            {
+                seen_colon = true;
+                last_colon = Some(i);
+                expect_scalar = true;
             }
+            _ => expect_scalar = false,
         }
         i += 1;
     }
@@ -1178,5 +1261,34 @@ detection:
             limited[0],
             Err(ParseError::RuleSizeLimitExceeded { .. })
         ));
+
+        // Unquoted apostrophes & quotes inside plain scalars must NOT swallow `---`
+        let plain_apostrophe = "\
+title: Attacker's Rule One
+description: Detects attacker's \"special\" tool at http://example.test 'tag'
+logsource: {}
+detection:
+  sel:
+    CommandLine: a
+  condition: sel
+---
+title: Rule Two After Apostrophe
+description: Also handles user's session (test)
+logsource: {}
+detection:
+  sel:
+    CommandLine: b
+  condition: sel
+";
+        let ap_results = parse_rules(plain_apostrophe);
+        assert_eq!(ap_results.len(), 2, "expected 2 rules, got {ap_results:?}");
+        assert_eq!(
+            ap_results[0].as_ref().unwrap().0.title,
+            "Attacker's Rule One"
+        );
+        assert_eq!(
+            ap_results[1].as_ref().unwrap().0.title,
+            "Rule Two After Apostrophe"
+        );
     }
 }

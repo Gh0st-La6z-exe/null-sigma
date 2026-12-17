@@ -937,7 +937,7 @@ fn value_matches(
     }
 
     // Base64 / Base64Offset are strictly case-sensitive: compare against `field.raw`
-    // and bypass lowercased Bloom masks / folded caches.
+    // while still leveraging pre-cached literal/token matchers and ASCII Bloom masks.
     if modifiers
         .iter()
         .any(|m| matches!(m, ValueModifier::Base64 | ValueModifier::Base64Offset))
@@ -946,18 +946,15 @@ fn value_matches(
             Some(s) => Cow::Borrowed(s),
             None => Cow::Owned(sigma_value.as_str_lossy()),
         };
-        return match match_mode {
-            MatchMode::Contains => wildcard_contains(&sigma_raw, field.raw, None),
-            MatchMode::StartsWith => wildcard_startswith(&sigma_raw, field.raw, None),
-            MatchMode::EndsWith => wildcard_endswith(&sigma_raw, field.raw, None),
-            _ => {
-                if sigma_value.has_wildcards() || sigma_raw.contains('\\') {
-                    wildcard_match(&sigma_raw, field.raw, None)
-                } else {
-                    sigma_raw == field.raw
-                }
-            }
-        };
+        return match_string_slice(
+            &sigma_raw,
+            sigma_value.has_wildcards() || sigma_raw.contains('\\'),
+            match_cache,
+            field.raw,
+            None,
+            &field.bloom,
+            match_mode,
+        );
     }
 
     // Case-insensitive fields for string matching (Sigma default behavior)
@@ -972,106 +969,70 @@ fn value_matches(
         sigma_lower_owned.as_str()
     };
 
-    // String matching with modifier-determined mode
-    match match_mode {
-        MatchMode::Contains => value_matches_contains(sigma_lower, match_cache, field),
-        MatchMode::StartsWith => value_matches_startswith(sigma_lower, match_cache, field),
-        MatchMode::EndsWith => value_matches_endswith(sigma_lower, match_cache, field),
-        _ => {
-            // Default: full match with wildcard support.
-            // Route through the tokenizer whenever the value contains wildcard or
-            // escape characters so `\*` / `\\` sequences compare by their unescaped
-            // literal form, per the Sigma escaping rules.
-            if sigma_value.has_wildcards() || sigma_lower.contains('\\') {
-                value_matches_wildcard(sigma_lower, match_cache, field)
-            } else {
-                if let Some(cache) = match_cache {
-                    if !cache.bloom_mask.is_empty() && !cache.bloom_mask.is_subset_of(&field.bloom)
-                    {
-                        return false;
-                    }
+    match_string_slice(
+        sigma_lower,
+        sigma_value.has_wildcards() || sigma_lower.contains('\\'),
+        match_cache,
+        field.folded,
+        field.chars,
+        &field.bloom,
+        match_mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_string_slice(
+    needle: &str,
+    has_wildcards_or_escapes: bool,
+    match_cache: Option<&ValueMatchCache>,
+    haystack: &str,
+    haystack_chars: Option<&[char]>,
+    field_bloom: &crate::bloom::Bloom256,
+    match_mode: MatchMode,
+) -> bool {
+    if let Some(cache) = match_cache {
+        if !cache.bloom_mask.is_empty() && !cache.bloom_mask.is_subset_of(field_bloom) {
+            return false;
+        }
+        if let Some(literal) = &cache.literal {
+            return match match_mode {
+                MatchMode::Contains => haystack.contains(literal.as_str()),
+                MatchMode::StartsWith => haystack.starts_with(literal.as_str()),
+                MatchMode::EndsWith => haystack.ends_with(literal.as_str()),
+                _ => literal == haystack,
+            };
+        }
+        if let Some(tokens) = &cache.tokens {
+            return match match_mode {
+                MatchMode::Contains => {
+                    wildcard_match_wrapped_tokens(tokens, haystack, haystack_chars, true, true)
                 }
-                sigma_lower == field.folded
-            }
+                MatchMode::StartsWith => {
+                    wildcard_match_wrapped_tokens(tokens, haystack, haystack_chars, false, true)
+                }
+                MatchMode::EndsWith => {
+                    wildcard_match_wrapped_tokens(tokens, haystack, haystack_chars, true, false)
+                }
+                _ => wildcard_match_tokens(tokens, haystack, haystack_chars),
+            };
         }
     }
-}
 
-fn value_matches_contains(
-    sigma_lower: &str,
-    match_cache: Option<&ValueMatchCache>,
-    field: FieldInputs<'_>,
-) -> bool {
-    if let Some(cache) = match_cache {
-        // Sub-256 bigram bloom filter pre-rejection: 1-cycle bitwise test.
-        if !cache.bloom_mask.is_empty() && !cache.bloom_mask.is_subset_of(&field.bloom) {
-            return false;
-        }
-        if let Some(literal) = &cache.literal {
-            return field.folded.contains(literal.as_str());
-        }
-        if let Some(tokens) = &cache.tokens {
-            return wildcard_match_wrapped_tokens(tokens, field.folded, field.chars, true, true);
-        }
+    if !has_wildcards_or_escapes {
+        return match match_mode {
+            MatchMode::Contains => haystack.contains(needle),
+            MatchMode::StartsWith => haystack.starts_with(needle),
+            MatchMode::EndsWith => haystack.ends_with(needle),
+            _ => needle == haystack,
+        };
     }
-    wildcard_contains(sigma_lower, field.folded, field.chars)
-}
 
-fn value_matches_startswith(
-    sigma_lower: &str,
-    match_cache: Option<&ValueMatchCache>,
-    field: FieldInputs<'_>,
-) -> bool {
-    if let Some(cache) = match_cache {
-        if !cache.bloom_mask.is_empty() && !cache.bloom_mask.is_subset_of(&field.bloom) {
-            return false;
-        }
-        if let Some(literal) = &cache.literal {
-            return field.folded.starts_with(literal.as_str());
-        }
-        if let Some(tokens) = &cache.tokens {
-            return wildcard_match_wrapped_tokens(tokens, field.folded, field.chars, false, true);
-        }
+    match match_mode {
+        MatchMode::Contains => wildcard_contains(needle, haystack, haystack_chars),
+        MatchMode::StartsWith => wildcard_startswith(needle, haystack, haystack_chars),
+        MatchMode::EndsWith => wildcard_endswith(needle, haystack, haystack_chars),
+        _ => wildcard_match(needle, haystack, haystack_chars),
     }
-    wildcard_startswith(sigma_lower, field.folded, field.chars)
-}
-
-fn value_matches_endswith(
-    sigma_lower: &str,
-    match_cache: Option<&ValueMatchCache>,
-    field: FieldInputs<'_>,
-) -> bool {
-    if let Some(cache) = match_cache {
-        if !cache.bloom_mask.is_empty() && !cache.bloom_mask.is_subset_of(&field.bloom) {
-            return false;
-        }
-        if let Some(literal) = &cache.literal {
-            return field.folded.ends_with(literal.as_str());
-        }
-        if let Some(tokens) = &cache.tokens {
-            return wildcard_match_wrapped_tokens(tokens, field.folded, field.chars, true, false);
-        }
-    }
-    wildcard_endswith(sigma_lower, field.folded, field.chars)
-}
-
-fn value_matches_wildcard(
-    sigma_lower: &str,
-    match_cache: Option<&ValueMatchCache>,
-    field: FieldInputs<'_>,
-) -> bool {
-    if let Some(cache) = match_cache {
-        if !cache.bloom_mask.is_empty() && !cache.bloom_mask.is_subset_of(&field.bloom) {
-            return false;
-        }
-        if let Some(literal) = &cache.literal {
-            return literal == field.folded;
-        }
-        if let Some(tokens) = &cache.tokens {
-            return wildcard_match_tokens(tokens, field.folded, field.chars);
-        }
-    }
-    wildcard_match(sigma_lower, field.folded, field.chars)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

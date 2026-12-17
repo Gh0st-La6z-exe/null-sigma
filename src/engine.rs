@@ -2063,8 +2063,13 @@ fn finalize_identifiers(
                         };
                         vmc.regex = Some(compiled);
                         cache_vec.push(vmc);
-                    } else if has_transforms || is_base64 || is_fieldref {
+                    } else if has_transforms || is_fieldref {
                         cache_vec.push(ValueMatchCache::default());
+                    } else if is_base64 {
+                        // Base64 / Base64Offset compare case-sensitively against raw field values,
+                        // so pre-build exact-case literals/tokens while keeping ASCII Bloom masks.
+                        let raw = val.as_str_lossy();
+                        cache_vec.push(crate::matcher::build_value_match_cache(&raw));
                     } else {
                         cache_vec.push(
                             folded
@@ -2077,12 +2082,12 @@ fn finalize_identifiers(
                 cond.values_match_cache = cache_vec;
                 cond.require_all = require_all;
                 cond.has_transforms = has_transforms;
-                cond.needs_chars = if is_regex || is_base64 || is_fieldref {
+                cond.needs_chars = if is_regex || is_fieldref {
                     false
                 } else if cond.has_transforms {
                     crate::matcher::condition_needs_char_cache(cond, &cond.values)
                 } else {
-                    cond.values_match_cache.iter().any(|c| c.tokens.is_some())
+                    !is_base64 && cond.values_match_cache.iter().any(|c| c.tokens.is_some())
                 };
 
                 // Information-Theoretic Literal Ordering: For conjunctions (|all),
