@@ -169,25 +169,6 @@ pub(crate) fn compute_tokens_bloom256(tokens: &[crate::types::PatToken]) -> Bloo
     bloom
 }
 
-/// Legacy 64-bit bigram bloom filter over case-folded ASCII bytes.
-#[allow(dead_code)]
-#[inline]
-#[must_use]
-pub(crate) fn compute_bloom64(s: &str) -> u64 {
-    let bytes = s.as_bytes();
-    if bytes.len() < 2 {
-        return 0;
-    }
-    let mut bloom = 0u64;
-    for window in bytes.windows(2) {
-        let b0 = window[0].to_ascii_lowercase();
-        let b1 = window[1].to_ascii_lowercase();
-        let h = ((u64::from(b0) * 31) ^ u64::from(b1)) & 63;
-        bloom |= 1u64 << h;
-    }
-    bloom
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

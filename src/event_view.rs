@@ -1,4 +1,4 @@
-use crate::fold::fold_key;
+use crate::fold::fold_str_into;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
@@ -38,13 +38,6 @@ pub struct EventScratch {
 }
 
 impl EventScratch {
-    /// Create a new empty [`EventScratch`].
-    #[allow(dead_code)]
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Return retained pool sizes `(keys, vecs, value_strings, char_vecs)` for diagnostics.
     #[doc(hidden)]
     #[must_use]
@@ -60,7 +53,7 @@ impl EventScratch {
     /// Reset and recycle event buffers into pools, bounding high-water retention
     /// so single oversized events cannot pin unbounded thread-local memory.
     pub(crate) fn reset(&mut self) {
-        for (k, mut v) in self.index.drain() {
+        for (mut k, mut v) in self.index.drain() {
             if self.vec_pool.len() < MAX_SCRATCH_POOL_RETAIN
                 && v.capacity() <= MAX_SCRATCH_ENTRY_CAP
             {
@@ -70,6 +63,7 @@ impl EventScratch {
             if self.key_pool.len() < MAX_SCRATCH_POOL_RETAIN
                 && k.capacity() <= MAX_SCRATCH_ENTRY_CAP
             {
+                k.clear();
                 self.key_pool.push(k);
             }
         }
@@ -132,6 +126,67 @@ impl std::ops::DerefMut for ScratchRef<'_> {
             ScratchRef::Borrowed(s) => s,
             ScratchRef::Owned(s) => s,
         }
+    }
+}
+
+enum FoldedKey<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+}
+
+fn register_field_index(
+    scratch: &mut EventScratch,
+    canonical_slots: &mut [u32; 64],
+    present_fields_mask: &mut u64,
+    key: FoldedKey<'_>,
+    idx: usize,
+) {
+    let folded: &str = match &key {
+        FoldedKey::Borrowed(s) => s,
+        FoldedKey::Owned(s) => s.as_str(),
+    };
+
+    if let Some(bit) = crate::field_mask::field_bit(folded) {
+        let b = usize::from(bit);
+        let mask = 1u64 << bit;
+        if (*present_fields_mask & mask) == 0 {
+            canonical_slots[b] = u32::try_from(idx).unwrap_or(u32::MAX);
+        } else {
+            canonical_slots[b] = u32::MAX;
+        }
+        *present_fields_mask |= mask;
+    }
+
+    if let Some(entry) = scratch.index.get_mut(folded) {
+        entry.push(idx);
+        if let FoldedKey::Owned(mut k) = key {
+            if scratch.key_pool.len() < MAX_SCRATCH_POOL_RETAIN
+                && k.capacity() <= MAX_SCRATCH_ENTRY_CAP
+            {
+                k.clear();
+                scratch.key_pool.push(k);
+            }
+        }
+    } else {
+        let k = match key {
+            FoldedKey::Owned(k) => k,
+            FoldedKey::Borrowed(s) => {
+                let mut k = scratch
+                    .key_pool
+                    .pop()
+                    .unwrap_or_else(|| String::with_capacity(32));
+                k.clear();
+                k.push_str(s);
+                k
+            }
+        };
+        let mut v = scratch
+            .vec_pool
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(4));
+        v.clear();
+        v.push(idx);
+        scratch.index.insert(k, v);
     }
 }
 
@@ -219,53 +274,26 @@ impl<'a, 's> EventView<'a, 's> {
                 let Ok(folded_str) = std::str::from_utf8(&key_buf[..key.len()]) else {
                     continue;
                 };
-
-                if let Some(bit) = crate::field_mask::field_bit(folded_str) {
-                    let b = bit as usize;
-                    if (present_fields_mask & (1u64 << bit)) == 0 {
-                        canonical_slots[b] = u32::try_from(idx).unwrap_or(u32::MAX);
-                    } else {
-                        canonical_slots[b] = u32::MAX;
-                    }
-                    present_fields_mask |= 1u64 << bit;
-                }
-
-                if let Some(entry) = scratch_ref.index.get_mut(folded_str) {
-                    entry.push(idx);
-                } else {
-                    let mut k = scratch_ref
-                        .key_pool
-                        .pop()
-                        .unwrap_or_else(|| String::with_capacity(32));
-                    k.clear();
-                    k.push_str(folded_str);
-                    let mut v = scratch_ref
-                        .vec_pool
-                        .pop()
-                        .unwrap_or_else(|| Vec::with_capacity(4));
-                    v.clear();
-                    v.push(idx);
-                    scratch_ref.index.insert(k, v);
-                }
+                register_field_index(
+                    &mut scratch_ref,
+                    &mut canonical_slots,
+                    &mut present_fields_mask,
+                    FoldedKey::Borrowed(folded_str),
+                    idx,
+                );
             } else {
-                let folded = fold_key(key);
-                if let Some(bit) = crate::field_mask::field_bit(&folded) {
-                    let b = bit as usize;
-                    if (present_fields_mask & (1u64 << bit)) == 0 {
-                        canonical_slots[b] = u32::try_from(idx).unwrap_or(u32::MAX);
-                    } else {
-                        canonical_slots[b] = u32::MAX;
-                    }
-                    present_fields_mask |= 1u64 << bit;
-                }
-                if let Some(entry) = scratch_ref.index.get_mut(&folded) {
-                    entry.push(idx);
-                } else {
-                    let mut v = scratch_ref.vec_pool.pop().unwrap_or_default();
-                    v.clear();
-                    v.push(idx);
-                    scratch_ref.index.insert(folded, v);
-                }
+                let mut k = scratch_ref
+                    .key_pool
+                    .pop()
+                    .unwrap_or_else(|| String::with_capacity(key.len().max(32)));
+                fold_str_into(&mut k, key);
+                register_field_index(
+                    &mut scratch_ref,
+                    &mut canonical_slots,
+                    &mut present_fields_mask,
+                    FoldedKey::Owned(k),
+                    idx,
+                );
             }
         }
 
@@ -297,14 +325,139 @@ impl<'a, 's> EventView<'a, 's> {
     #[inline]
     #[must_use]
     pub(crate) fn canonical_slot(&self, bit: u8) -> u32 {
-        self.canonical_slots[bit as usize]
+        self.canonical_slots
+            .get(usize::from(bit))
+            .copied()
+            .unwrap_or(u32::MAX)
     }
 
-    /// Return the indices slice for a folded field, or None if absent.
+    /// Return the indices slice for a folded field, or `None` if absent.
     #[inline]
     #[must_use]
     pub(crate) fn field_indices(&self, field_folded: &str) -> Option<&[usize]> {
         self.scratch.index.get(field_folded).map(Vec::as_slice)
+    }
+
+    /// Visit value indices mapped to canonical `bit` (across all aliases if multi-key),
+    /// or look up `fallback_folded` when `bit >= 64`.
+    ///
+    /// Short-circuits and returns `true` as soon as `f(idx)` returns `true`;
+    /// returns `false` if absent or `f` returns `false` for all indices.
+    #[allow(dead_code)] // Consumed by engine.rs multi-alias slot traversal
+    #[inline]
+    pub(crate) fn for_each_slot_index_or<F>(&self, bit: u8, fallback_folded: &str, mut f: F) -> bool
+    where
+        F: FnMut(usize) -> bool,
+    {
+        if usize::from(bit) < 64 {
+            if (self.present_fields_mask & (1u64 << bit)) == 0 {
+                return false;
+            }
+            let slot_idx = self.canonical_slots[usize::from(bit)];
+            if slot_idx != u32::MAX {
+                return f(slot_idx as usize);
+            }
+            for &alias in crate::field_mask::bit_fields(bit) {
+                if let Some(indices) = self.scratch.index.get(alias) {
+                    for &idx in indices {
+                        if f(idx) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        if !fallback_folded.is_empty() {
+            if let Some(indices) = self.scratch.index.get(fallback_folded) {
+                for &idx in indices {
+                    if f(idx) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Collect all value indices for `bit` (including all aliases in
+    /// [`crate::field_mask::bit_fields`] when `canonical_slot == u32::MAX`, deduplicated)
+    /// or for `field_folded` when `bit` is `None` (or `>= 64`).
+    ///
+    /// Avoids heap allocation when `<= 8` indices are present by returning a slice into `stack`.
+    #[allow(dead_code)] // Consumed by engine.rs / matcher.rs multi-alias index collection
+    #[inline]
+    #[must_use]
+    pub(crate) fn collect_slot_indices<'b>(
+        &self,
+        bit: Option<u8>,
+        field_folded: &str,
+        stack: &'b mut [usize; 8],
+        heap: &'b mut Vec<usize>,
+    ) -> &'b [usize] {
+        #[inline]
+        fn push_unique_index(
+            idx: usize,
+            stack_len: &mut usize,
+            stack: &mut [usize; 8],
+            heap: &mut Vec<usize>,
+            spilled: &mut bool,
+        ) {
+            if !*spilled {
+                if stack[..*stack_len].contains(&idx) {
+                    return;
+                }
+                if *stack_len < stack.len() {
+                    stack[*stack_len] = idx;
+                    *stack_len += 1;
+                    return;
+                }
+                heap.clear();
+                heap.extend_from_slice(&stack[..*stack_len]);
+                *spilled = true;
+            }
+            heap.push(idx);
+        }
+
+        if let Some(b) = bit {
+            if usize::from(b) < 64 {
+                if (self.present_fields_mask & (1u64 << b)) == 0 {
+                    return &[];
+                }
+                let slot_idx = self.canonical_slots[usize::from(b)];
+                if slot_idx != u32::MAX {
+                    stack[0] = slot_idx as usize;
+                    return &stack[..1];
+                }
+                let mut stack_len = 0usize;
+                let mut spilled = false;
+                for &alias in crate::field_mask::bit_fields(b) {
+                    if let Some(indices) = self.scratch.index.get(alias) {
+                        for &idx in indices {
+                            push_unique_index(idx, &mut stack_len, stack, heap, &mut spilled);
+                        }
+                    }
+                }
+                if spilled {
+                    heap.sort_unstable();
+                    heap.dedup();
+                    return heap.as_slice();
+                }
+                return &stack[..stack_len];
+            }
+        }
+
+        let Some(stored) = self.scratch.index.get(field_folded) else {
+            return &[];
+        };
+        if stored.len() <= stack.len() {
+            stack[..stored.len()].copy_from_slice(stored);
+            return &stack[..stored.len()];
+        }
+        heap.clear();
+        heap.extend_from_slice(stored);
+        heap.as_slice()
     }
 
     /// Total number of raw values stored in this event view.
@@ -325,22 +478,6 @@ impl<'a, 's> EventView<'a, 's> {
             .get(field_folded)
             .into_iter()
             .flat_map(move |indices| indices.iter().copied().map(|idx| (idx, self.raw_at(idx))))
-    }
-
-    /// Copy field indices into `out` (avoids a fresh Vec alloc per condition).
-    #[allow(dead_code)]
-    pub(crate) fn collect_indices_for_field(&self, field_folded: &str, out: &mut Vec<usize>) {
-        out.clear();
-        if let Some(indices) = self.scratch.index.get(field_folded) {
-            out.extend_from_slice(indices);
-        }
-    }
-
-    /// Copy all value indices into `out`.
-    #[allow(dead_code)]
-    pub(crate) fn collect_indices_all(&self, out: &mut Vec<usize>) {
-        out.clear();
-        out.extend(0..self.total_values);
     }
 
     /// Iterate all values with stable per-event indices.
@@ -371,18 +508,7 @@ impl<'a, 's> EventView<'a, 's> {
                 .value_string_pool
                 .pop()
                 .unwrap_or_else(|| String::with_capacity(128));
-            s.clear();
-            if raw.is_ascii() {
-                for b in raw.as_bytes() {
-                    s.push(b.to_ascii_lowercase() as char);
-                }
-            } else {
-                for c in raw.chars() {
-                    for lc in c.to_lowercase() {
-                        s.push(lc);
-                    }
-                }
-            }
+            fold_str_into(&mut s, raw);
             self.scratch.value_folded[idx] = Some(s);
         }
     }
@@ -427,7 +553,6 @@ impl<'a, 's> EventView<'a, 's> {
     /// Borrow the cached 256-bit bloom mask. Call [`Self::ensure_bloom`] first.
     #[inline]
     #[must_use]
-    #[allow(dead_code)]
     pub(crate) fn bloom_at(&self, idx: usize) -> crate::bloom::Bloom256 {
         if self.bypass_bloom {
             crate::bloom::Bloom256::ALL_ONES
@@ -477,7 +602,7 @@ impl<'a, 's> EventView<'a, 's> {
         let bloom = if self.bypass_bloom {
             crate::bloom::Bloom256::ALL_ONES
         } else {
-            self.scratch.value_bloom[idx].unwrap_or(crate::bloom::Bloom256::ZERO)
+            self.scratch.value_bloom[idx].unwrap_or(crate::bloom::Bloom256::ALL_ONES)
         };
         FieldInputs {
             raw,
@@ -490,13 +615,16 @@ impl<'a, 's> EventView<'a, 's> {
 
 impl Drop for EventView<'_, '_> {
     fn drop(&mut self) {
-        self.scratch.reset();
+        if matches!(self.scratch, ScratchRef::Borrowed(_)) {
+            self.scratch.reset();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::EventView;
+    use super::{EventScratch, EventView};
+    use crate::bloom::Bloom256;
     use std::collections::HashMap;
 
     #[test]
@@ -523,13 +651,13 @@ mod tests {
     }
 
     #[test]
-    fn folded_value_is_cached_and_case_folded() {
+    fn folded_value_is_cached_and_matches_final_sigma() {
         let mut event = HashMap::new();
-        event.insert("CommandLine".to_string(), "PowerShell -ENC".to_string());
+        event.insert("CommandLine".to_string(), "PowerShell -ENC ΑΒΣ".to_string());
         let mut view = EventView::from_map(&event);
         let idx = view.values_for_field("commandline").next().unwrap().0;
         view.ensure_folded(idx);
-        assert_eq!(view.folded_at(idx), "powershell -enc");
+        assert_eq!(view.folded_at(idx), "powershell -enc αβς");
         // Second call must return the same cached string (pointer-stable after ensure).
         let ptr1 = view.folded_at(idx).as_ptr();
         let ptr2 = view.folded_at(idx).as_ptr();
@@ -566,15 +694,141 @@ mod tests {
     }
 
     #[test]
-    fn bloom_filter_is_cached_and_consistent() {
+    fn bloom_filter_is_cached_and_consistent_and_uncached_is_all_ones() {
         let mut event = HashMap::new();
         event.insert("CommandLine".to_string(), "cmd.exe /c echo hi".to_string());
         let mut view = EventView::from_map(&event);
         let idx = view.values_for_field("commandline").next().unwrap().0;
+        view.ensure_folded(idx);
+        assert_eq!(view.match_inputs(idx, false).bloom, Bloom256::ALL_ONES);
+
         view.ensure_bloom(idx);
         let b = view.bloom_at(idx);
         assert!(!b.is_empty());
         let needle_b = crate::bloom::compute_bloom256("echo hi");
         assert!(needle_b.is_subset_of(&b));
+        assert_eq!(view.match_inputs(idx, false).bloom, b);
+    }
+
+    #[test]
+    fn collect_slot_indices_collects_all_aliases_without_heap_alloc_up_to_8() {
+        let mut event = HashMap::new();
+        event.insert("CommandLine".to_string(), "v1".to_string());
+        event.insert("command_line".to_string(), "v2".to_string());
+        event.insert("COMMANDLINE".to_string(), "v3".to_string());
+        event.insert("COMMAND_LINE".to_string(), "v4".to_string());
+
+        let view = EventView::from_map(&event);
+        assert_eq!(view.canonical_slot(0), u32::MAX);
+
+        let mut stack = [0usize; 8];
+        let mut heap = Vec::new();
+        let indices = view.collect_slot_indices(Some(0), "commandline", &mut stack, &mut heap);
+        let mut vals: Vec<&str> = indices.iter().map(|&i| view.raw_at(i)).collect();
+        assert_eq!(heap.capacity(), 0);
+        vals.sort_unstable();
+        assert_eq!(vals, vec!["v1", "v2", "v3", "v4"]);
+    }
+
+    #[test]
+    fn collect_slot_indices_spills_to_heap_above_8_and_resets_for_small_calls() {
+        let mut event = HashMap::new();
+        let keys = [
+            "CommandLine",
+            "commandline",
+            "COMMANDLINE",
+            "commandLine",
+            "Command_Line",
+            "command_line",
+            "COMMAND_LINE",
+            "cOmMaNdLiNe",
+            "CoMmAnDlInE",
+            "cOmMaNd_LiNe",
+        ];
+        for (i, key) in keys.iter().enumerate() {
+            event.insert((*key).to_string(), format!("val_{i}"));
+        }
+        event.insert("Image".to_string(), "only_image".to_string());
+
+        let view = EventView::from_map(&event);
+        let mut stack = [0usize; 8];
+        let mut heap = Vec::new();
+        let indices = view.collect_slot_indices(Some(0), "commandline", &mut stack, &mut heap);
+        assert_eq!(indices.len(), 10);
+        let mut dedup_check = indices.to_vec();
+        dedup_check.sort_unstable();
+        dedup_check.dedup();
+        assert_eq!(dedup_check.len(), 10);
+
+        // Reusing the same non-empty `heap` for a <= 8 lookup must return `&stack[..]` cleanly.
+        let image_indices = view.collect_slot_indices(Some(1), "image", &mut stack, &mut heap);
+        assert_eq!(image_indices.len(), 1);
+        assert_eq!(view.raw_at(image_indices[0]), "only_image");
+
+        // Absent canonical field returns empty slice.
+        assert!(view
+            .collect_slot_indices(Some(2), "parentimage", &mut stack, &mut heap)
+            .is_empty());
+
+        // Non-canonical fallback.
+        assert!(view
+            .collect_slot_indices(None, "missing_field", &mut stack, &mut heap)
+            .is_empty());
+    }
+
+    #[test]
+    fn for_each_slot_index_or_visits_all_aliases_and_fallback() {
+        let mut event = HashMap::new();
+        event.insert("CommandLine".to_string(), "alpha".to_string());
+        event.insert("command_line".to_string(), "beta".to_string());
+        event.insert("EventID".to_string(), "4688".to_string());
+
+        let view = EventView::from_map(&event);
+        let mut visited = Vec::new();
+        let stopped = view.for_each_slot_index_or(0, "commandline", |idx| {
+            visited.push(view.raw_at(idx));
+            false
+        });
+        assert!(!stopped);
+        visited.sort_unstable();
+        assert_eq!(visited, vec!["alpha", "beta"]);
+
+        assert!(view.for_each_slot_index_or(0, "commandline", |idx| { view.raw_at(idx) == "beta" }));
+        assert!(!view.for_each_slot_index_or(1, "image", |_| true));
+
+        // Out-of-range bit falls back to `fallback_folded`.
+        let mut event_ids = Vec::new();
+        let hit = view.for_each_slot_index_or(u8::MAX, "eventid", |idx| {
+            event_ids.push(view.raw_at(idx));
+            true
+        });
+        assert!(hit);
+        assert_eq!(event_ids, vec!["4688"]);
+    }
+
+    #[test]
+    fn scratch_reset_clears_and_reuses_keys_on_slow_path() {
+        let mut scratch = EventScratch::default();
+        let long_or_unicode_key = format!("Custom_Key_Σ_{}", "x".repeat(64));
+
+        {
+            let mut event = HashMap::new();
+            event.insert(long_or_unicode_key.clone(), "v1".to_string());
+            let _view = EventView::from_scratch_and_map(&mut scratch, &event);
+        }
+
+        // After drop, borrowed scratch was reset and key was cleared before pushing to key_pool.
+        assert_eq!(scratch.retained_pool_counts().0, 1);
+        assert!(scratch.key_pool[0].is_empty());
+
+        let pooled_ptr = scratch.key_pool[0].as_ptr();
+        {
+            let mut event2 = HashMap::new();
+            event2.insert(long_or_unicode_key, "v2".to_string());
+            let view2 = EventView::from_scratch_and_map(&mut scratch, &event2);
+            // Key was popped from key_pool (reused without new heap alloc).
+            let (stored_k, _) = view2.scratch.index.iter().next().unwrap();
+            assert_eq!(stored_k.as_ptr(), pooled_ptr);
+        }
     }
 }

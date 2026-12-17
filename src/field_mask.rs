@@ -8,154 +8,141 @@
 // from the event being evaluated.
 // =============================================================================
 
-/// Return the dense bit index (0..64) for a folded (lowercased) field name, if known.
-#[inline]
-pub(crate) fn field_bit(s: &str) -> Option<u8> {
-    match s {
-        "commandline" | "command_line" => Some(0),
-        "image" => Some(1),
-        "parentimage" | "parent_image" => Some(2),
-        "parentcommandline" | "parent_command_line" => Some(3),
-        "originalfilename" | "original_file_name" => Some(4),
-        "currentdirectory" | "current_directory" => Some(5),
-        "user" => Some(6),
-        "logonid" | "logon_id" => Some(7),
-        "integritylevel" | "integrity_level" => Some(8),
-        "hashes" => Some(9),
-        "processid" | "process_id" => Some(10),
-        "parentprocessid" | "parent_process_id" => Some(11),
-        "processguid" | "process_guid" => Some(12),
-        "parentprocessguid" | "parent_process_guid" => Some(13),
-        "company" => Some(14),
-        "product" => Some(15),
-        "description" => Some(16),
-        "fileversion" | "file_version" => Some(17),
-        "targetfilename" | "target_filename" => Some(18),
-        "targetobject" | "target_object" => Some(19),
-        "details" => Some(20),
-        "destinationip" | "destination_ip" => Some(21),
-        "destinationport" | "destination_port" => Some(22),
-        "destinationhostname" | "destination_hostname" => Some(23),
-        "sourceip" | "source_ip" => Some(24),
-        "sourceport" | "source_port" => Some(25),
-        "protocol" => Some(26),
-        "queryname" | "query_name" => Some(27),
-        "pipename" | "pipe_name" => Some(28),
-        "scriptblocktext" | "script_block_text" => Some(29),
-        "scriptblockid" | "script_block_id" => Some(30),
-        "targetusername" | "target_user_name" => Some(31),
-        "targetdomainname" | "target_domain_name" => Some(32),
-        "subjectusername" | "subject_user_name" => Some(33),
-        "subjectdomainname" | "subject_domain_name" => Some(34),
-        "servicename" | "service_name" => Some(35),
-        "servicefilename" | "service_file_name" => Some(36),
-        "taskname" | "task_name" => Some(37),
-        "eventtype" | "event_type" => Some(38),
-        "imageloaded" | "image_loaded" => Some(39),
-        "sourceimage" | "source_image" => Some(40),
-        "targetimage" | "target_image" => Some(41),
-        "calltrace" | "call_trace" => Some(42),
-        "grantedaccess" | "granted_access" => Some(43),
-        "hostapplication" | "host_application" => Some(44),
-        "hostname" | "host_name" => Some(45),
-        "newvalue" | "new_value" => Some(46),
-        "oldvalue" | "old_value" => Some(47),
-        "threatname" | "threat_name" => Some(48),
-        "path" => Some(49),
-        "comm" => Some(50),
-        "exe" => Some(51),
-        "key" => Some(52),
-        "syscall" => Some(53),
-        "cwd" => Some(54),
-        "proctitle" => Some(55),
-        "md5" => Some(56),
-        "sha1" => Some(57),
-        "sha256" => Some(58),
-        "imphash" => Some(59),
-        "utctime" | "utc_time" => Some(60),
-        "creationutctime" | "creation_utc_time" => Some(61),
-        "signature" => Some(62),
-        "signed" => Some(63),
-        _ => None,
+/// Canonical Sigma field names and their `snake_case` aliases indexed by bit slot (`0..64`).
+///
+/// The first entry in each slice is the canonical folded Sigma name returned by [`bit_field`].
+/// Every entry in `CANONICAL_FIELDS[bit]` maps back to `Some(bit)` via [`field_bit`].
+pub(crate) const CANONICAL_FIELDS: [&[&str]; 64] = [
+    &["commandline", "command_line"],
+    &["image"],
+    &["parentimage", "parent_image"],
+    &["parentcommandline", "parent_command_line"],
+    &["originalfilename", "original_file_name"],
+    &["currentdirectory", "current_directory"],
+    &["user"],
+    &["logonid", "logon_id"],
+    &["integritylevel", "integrity_level"],
+    &["hashes"],
+    &["processid", "process_id"],
+    &["parentprocessid", "parent_process_id"],
+    &["processguid", "process_guid"],
+    &["parentprocessguid", "parent_process_guid"],
+    &["company"],
+    &["product"],
+    &["description"],
+    &["fileversion", "file_version"],
+    &["targetfilename", "target_filename"],
+    &["targetobject", "target_object"],
+    &["details"],
+    &["destinationip", "destination_ip"],
+    &["destinationport", "destination_port"],
+    &["destinationhostname", "destination_hostname"],
+    &["sourceip", "source_ip"],
+    &["sourceport", "source_port"],
+    &["protocol"],
+    &["queryname", "query_name"],
+    &["pipename", "pipe_name"],
+    &["scriptblocktext", "script_block_text"],
+    &["scriptblockid", "script_block_id"],
+    &["targetusername", "target_user_name"],
+    &["targetdomainname", "target_domain_name"],
+    &["subjectusername", "subject_user_name"],
+    &["subjectdomainname", "subject_domain_name"],
+    &["servicename", "service_name"],
+    &["servicefilename", "service_file_name"],
+    &["taskname", "task_name"],
+    &["eventtype", "event_type"],
+    &["imageloaded", "image_loaded"],
+    &["sourceimage", "source_image"],
+    &["targetimage", "target_image"],
+    &["calltrace", "call_trace"],
+    &["grantedaccess", "granted_access"],
+    &["hostapplication", "host_application"],
+    &["hostname", "host_name"],
+    &["newvalue", "new_value"],
+    &["oldvalue", "old_value"],
+    &["threatname", "threat_name"],
+    &["path"],
+    &["comm"],
+    &["exe"],
+    &["key"],
+    &["syscall"],
+    &["cwd"],
+    &["proctitle"],
+    &["md5"],
+    &["sha1"],
+    &["sha256"],
+    &["imphash"],
+    &["utctime", "utc_time"],
+    &["creationutctime", "creation_utc_time"],
+    &["signature"],
+    &["signed"],
+];
+
+/// Compile-time bucket mask keyed by ASCII lowercase first byte (`a..=z`).
+/// Derived directly from [`CANONICAL_FIELDS`] so `field_bit` and `bit_fields`
+/// remain exact inverses with zero duplicate tables.
+const FIRST_BYTE_BUCKETS: [u64; 26] = {
+    let mut buckets = [0u64; 26];
+    let mut bit = 0usize;
+    while bit < CANONICAL_FIELDS.len() {
+        let aliases = CANONICAL_FIELDS[bit];
+        let mut i = 0usize;
+        while i < aliases.len() {
+            let first = aliases[i].as_bytes()[0];
+            assert!(
+                first.is_ascii_lowercase(),
+                "canonical field aliases must start with ASCII lowercase"
+            );
+            buckets[(first - b'a') as usize] |= 1u64 << bit;
+            i += 1;
+        }
+        bit += 1;
     }
+    buckets
+};
+
+/// Return the dense bit index (`0..64`) for a folded (lowercased) field name, if known.
+#[inline]
+#[must_use]
+pub(crate) fn field_bit(s: &str) -> Option<u8> {
+    let first = *s.as_bytes().first()?;
+    if !first.is_ascii_lowercase() {
+        return None;
+    }
+    let mut mask = FIRST_BYTE_BUCKETS[usize::from(first - b'a')];
+    while mask != 0 {
+        let bit = mask.trailing_zeros();
+        mask &= mask - 1;
+        if CANONICAL_FIELDS[bit as usize].contains(&s) {
+            return u8::try_from(bit).ok();
+        }
+    }
+    None
 }
 
-/// Return the canonical folded field name for a given bit (0..63).
+/// Return all folded field name aliases mapped to `bit` (`0..64`), or `&[]` if out of range.
 #[inline]
+#[must_use]
+pub(crate) fn bit_fields(bit: u8) -> &'static [&'static str] {
+    CANONICAL_FIELDS
+        .get(usize::from(bit))
+        .copied()
+        .unwrap_or(&[])
+}
+
+/// Return the primary canonical folded field name for a given bit (`0..64`).
+#[inline]
+#[must_use]
 pub(crate) fn bit_field(bit: u8) -> Option<&'static str> {
-    match bit {
-        0 => Some("commandline"),
-        1 => Some("image"),
-        2 => Some("parentimage"),
-        3 => Some("parentcommandline"),
-        4 => Some("originalfilename"),
-        5 => Some("currentdirectory"),
-        6 => Some("user"),
-        7 => Some("logonid"),
-        8 => Some("integritylevel"),
-        9 => Some("hashes"),
-        10 => Some("processid"),
-        11 => Some("parentprocessid"),
-        12 => Some("processguid"),
-        13 => Some("parentprocessguid"),
-        14 => Some("company"),
-        15 => Some("product"),
-        16 => Some("description"),
-        17 => Some("fileversion"),
-        18 => Some("targetfilename"),
-        19 => Some("targetobject"),
-        20 => Some("details"),
-        21 => Some("destinationip"),
-        22 => Some("destinationport"),
-        23 => Some("destinationhostname"),
-        24 => Some("sourceip"),
-        25 => Some("sourceport"),
-        26 => Some("protocol"),
-        27 => Some("queryname"),
-        28 => Some("pipename"),
-        29 => Some("scriptblocktext"),
-        30 => Some("scriptblockid"),
-        31 => Some("targetusername"),
-        32 => Some("targetdomainname"),
-        33 => Some("subjectusername"),
-        34 => Some("subjectdomainname"),
-        35 => Some("servicename"),
-        36 => Some("servicefilename"),
-        37 => Some("taskname"),
-        38 => Some("eventtype"),
-        39 => Some("imageloaded"),
-        40 => Some("sourceimage"),
-        41 => Some("targetimage"),
-        42 => Some("calltrace"),
-        43 => Some("grantedaccess"),
-        44 => Some("hostapplication"),
-        45 => Some("hostname"),
-        46 => Some("newvalue"),
-        47 => Some("oldvalue"),
-        48 => Some("threatname"),
-        49 => Some("path"),
-        50 => Some("comm"),
-        51 => Some("exe"),
-        52 => Some("key"),
-        53 => Some("syscall"),
-        54 => Some("cwd"),
-        55 => Some("proctitle"),
-        56 => Some("md5"),
-        57 => Some("sha1"),
-        58 => Some("sha256"),
-        59 => Some("imphash"),
-        60 => Some("utctime"),
-        61 => Some("creationutctime"),
-        62 => Some("signature"),
-        63 => Some("signed"),
-        _ => None,
-    }
+    bit_fields(bit).first().copied()
 }
 
 /// Compute the 64-bit mask for a single folded field name.
-/// Returns 0 if the field is not in the canonical bit dictionary.
+/// Returns `0` if the field is not in the canonical bit dictionary.
 #[cfg(test)]
 #[inline]
+#[must_use]
 pub(crate) fn single_field_mask(s: &str) -> u64 {
     field_bit(s).map_or(0, |bit| 1u64 << bit)
 }
@@ -163,6 +150,7 @@ pub(crate) fn single_field_mask(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn test_all_64_bits_unique() {
@@ -248,8 +236,30 @@ mod tests {
             seen[bit as usize] = true;
         }
         assert_eq!(bit_field(64), None);
+        assert!(bit_fields(64).is_empty());
 
         assert!(seen.iter().all(|&b| b), "all 64 bits must be covered");
+    }
+
+    #[test]
+    fn test_every_alias_round_trips_through_field_bit() {
+        let mut all_aliases = HashSet::new();
+        for slot in 0u8..64 {
+            let aliases = bit_fields(slot);
+            assert!(!aliases.is_empty(), "slot {slot} must have >= 1 alias");
+            assert_eq!(bit_field(slot), aliases.first().copied());
+            for &alias in aliases {
+                assert!(
+                    all_aliases.insert(alias),
+                    "duplicate alias {alias} across slots"
+                );
+                assert_eq!(
+                    field_bit(alias),
+                    Some(slot),
+                    "alias {alias} in bit_fields({slot}) must round-trip to {slot}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -262,6 +272,8 @@ mod tests {
 
     #[test]
     fn test_unknown_field_returns_none() {
+        assert_eq!(field_bit(""), None);
+        assert_eq!(field_bit("CommandLine"), None);
         assert_eq!(field_bit("totally_unknown_custom_field"), None);
         assert_eq!(single_field_mask("totally_unknown_custom_field"), 0);
     }
