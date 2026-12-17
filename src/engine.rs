@@ -29,7 +29,7 @@ use crate::condition::{
 };
 use crate::event_view::EventView;
 use crate::fieldmap::FieldMapping;
-use crate::fold::{fold_key, fold_value};
+use crate::fold::{fold_key, fold_str_into, fold_value};
 use crate::matcher::{match_identifier_on_view, match_identifier_with_cache_on_view};
 use crate::parser::{parse_rule_with_limits, parse_rules_with_limits, ParseError, ParseLimits};
 use crate::types::{
@@ -80,7 +80,6 @@ struct CompiledRule {
 /// batch callers may reuse one instance across events.
 #[derive(Debug, Default)]
 pub struct EvalScratch {
-    pub(crate) id_results: Vec<bool>,
     pub(crate) id_state: Vec<u8>,
     pub(crate) candidate_mask: RuleBitSet,
     pub(crate) discriminator_buf: String,
@@ -88,7 +87,6 @@ pub struct EvalScratch {
     pub(crate) parent_image_base_buf: String,
     pub(crate) orig_file_base_buf: String,
     pub(crate) event_scratch: crate::event_view::EventScratch,
-    pub(crate) matched_conditions: Vec<usize>,
 }
 
 impl EvalScratch {
@@ -96,15 +94,6 @@ impl EvalScratch {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Resize and zero identifier results in an explicit buffer.
-    #[inline]
-    pub(crate) fn reset_vec_results(results: &mut Vec<bool>, ident_count: usize) {
-        results.resize(ident_count, false);
-        if ident_count > 0 {
-            results[..ident_count].fill(false);
-        }
     }
 
     /// Resize and zero identifier state (0 = uncomputed) in an explicit buffer.
@@ -382,25 +371,6 @@ pub struct SigmaEngine {
     limits: RuleLoadLimits,
 }
 
-/// Fold `s` to Unicode lowercase into `buf` with zero heap allocation (beyond
-/// reusing `buf`'s existing capacity). Uses a tight byte loop for ASCII inputs.
-#[inline]
-fn fold_str_into(buf: &mut String, s: &str) {
-    buf.clear();
-    if s.is_ascii() {
-        buf.reserve(s.len());
-        for b in s.bytes() {
-            buf.push(b.to_ascii_lowercase() as char);
-        }
-    } else {
-        for ch in s.chars() {
-            for lc in ch.to_lowercase() {
-                buf.push(lc);
-            }
-        }
-    }
-}
-
 /// Extract the trimmed, Unicode-lowercased path basename of `raw` into `buf`.
 /// Returns `false` if the extracted component is empty.
 #[inline]
@@ -423,21 +393,13 @@ fn for_each_slot_index<F>(view: &EventView, slot: u8, event_fields_mask: u64, mu
 where
     F: FnMut(usize),
 {
-    if (event_fields_mask & (1u64 << slot)) == 0 {
+    if usize::from(slot) >= 64 || (event_fields_mask & (1u64 << slot)) == 0 {
         return;
     }
-    let view_slot = view.canonical_slot(slot);
-    if view_slot != u32::MAX {
-        f(view_slot as usize);
-        return;
-    }
-    if let Some(field_name) = crate::field_mask::bit_field(slot) {
-        if let Some(indices) = view.field_indices(field_name) {
-            for &idx in indices {
-                f(idx);
-            }
-        }
-    }
+    let _ = view.for_each_slot_index_or(slot, "", |idx| {
+        f(idx);
+        false
+    });
 }
 
 /// Return `true` if `f(view, idx)` holds for ANY value in `view` mapped to `slot`.
@@ -446,28 +408,18 @@ fn any_slot_index_mut<F>(view: &mut EventView, slot: u8, event_fields_mask: u64,
 where
     F: FnMut(&mut EventView, usize) -> bool,
 {
+    if usize::from(slot) >= 64 {
+        return true; // Soundness fallback: never false-negative if unresolvable
+    }
     if (event_fields_mask & (1u64 << slot)) == 0 {
         return false;
     }
-    let view_slot = view.canonical_slot(slot);
-    if view_slot != u32::MAX {
-        return f(view, view_slot as usize);
-    }
     let mut stack = [0usize; 8];
-    let heap: Vec<usize>;
-    let indices: &[usize] = match crate::field_mask::bit_field(slot)
-        .and_then(|field_name| view.field_indices(field_name))
-    {
-        Some(stored) if stored.len() <= 8 => {
-            stack[..stored.len()].copy_from_slice(stored);
-            &stack[..stored.len()]
-        }
-        Some(stored) => {
-            heap = stored.to_vec();
-            &heap
-        }
-        None => return true, // Soundness fallback: never false-negative if unresolvable
-    };
+    let mut heap = Vec::new();
+    let indices = view.collect_slot_indices(Some(slot), "", &mut stack, &mut heap);
+    if indices.is_empty() {
+        return true; // Soundness fallback: never false-negative if unresolvable
+    }
     indices.iter().any(|&idx| f(view, idx))
 }
 
@@ -476,16 +428,13 @@ fn any_basename_matches<F>(view: &EventView, slot: u8, matches: F) -> bool
 where
     F: Fn(&str) -> bool,
 {
-    let Some(field_name) = crate::field_mask::bit_field(slot) else {
+    if crate::field_mask::bit_field(slot).is_none() {
         return true;
-    };
-    let Some(indices) = view.field_indices(field_name) else {
-        return false;
-    };
+    }
     let mut scratch = String::new();
-    indices
-        .iter()
-        .any(|&idx| fold_basename_into(&mut scratch, view.raw_at(idx)) && matches(scratch.as_str()))
+    view.for_each_slot_index_or(slot, "", |idx| {
+        fold_basename_into(&mut scratch, view.raw_at(idx)) && matches(scratch.as_str())
+    })
 }
 
 #[inline(always)]
@@ -630,21 +579,174 @@ fn rule_feasibility_passes(
     }
 }
 
+struct EventLogsource<'a> {
+    category: Option<&'a str>,
+    product: Option<&'a str>,
+    service: Option<&'a str>,
+    cat_hash: u32,
+    prod_hash: u32,
+    svc_hash: u32,
+}
+
+#[inline]
+fn first_view_field<'a>(
+    view: &EventView<'a, '_>,
+    primary: &str,
+    fallback: &str,
+) -> Option<&'a str> {
+    view.field_indices(primary)
+        .and_then(|indices| indices.first().map(|&i| view.raw_at(i)))
+        .or_else(|| {
+            view.field_indices(fallback)
+                .and_then(|indices| indices.first().map(|&i| view.raw_at(i)))
+        })
+}
+
+#[inline]
+fn extract_event_logsource<'a>(view: &EventView<'a, '_>) -> EventLogsource<'a> {
+    let category = first_view_field(view, "event_category", "category");
+    let product = first_view_field(view, "event_product", "product");
+    let service = first_view_field(view, "event_service", "service");
+    EventLogsource {
+        category,
+        product,
+        service,
+        cat_hash: category.map_or(0, hash_logsource),
+        prod_hash: product.map_or(0, hash_logsource),
+        svc_hash: service.map_or(0, hash_logsource),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefilterOutcome {
+    RejectedLogsource,
+    RejectedFields,
+    RejectedBloom,
+    RejectedBranches,
+    RejectedColdLogsource,
+    Passed,
+}
+
 #[inline(always)]
 #[allow(clippy::inline_always)]
-fn parse_ascii_u32(s: &str) -> Option<u32> {
-    let bytes = s.trim().as_bytes();
-    if bytes.is_empty() || bytes.len() > 10 {
-        return None;
-    }
-    let mut val: u32 = 0;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
+fn mark_candidates<K, Q>(index: &HashMap<K, Vec<u32>>, key: &Q, candidate_mask: &mut RuleBitSet)
+where
+    K: Eq + std::hash::Hash + std::borrow::Borrow<Q>,
+    Q: Eq + std::hash::Hash + ?Sized,
+{
+    if let Some(rules) = index.get(key) {
+        for &r in rules {
+            candidate_mask.set(r as usize);
         }
-        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
     }
-    Some(val)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn mark_dual_basename_candidates(
+    primary_index: &HashMap<String, Vec<u32>>,
+    secondary_index: &HashMap<String, Vec<u32>>,
+    view: &EventView<'_, '_>,
+    slot: u8,
+    event_fields_mask: u64,
+    discriminator_buf: &mut String,
+    base_buf: &mut String,
+    candidate_mask: &mut RuleBitSet,
+) {
+    for_each_slot_index(view, slot, event_fields_mask, |idx| {
+        if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
+            let key = discriminator_buf.as_str();
+            if base_buf.is_empty() {
+                base_buf.push_str(key);
+            }
+            mark_candidates(primary_index, key, candidate_mask);
+            mark_candidates(secondary_index, key, candidate_mask);
+        }
+    });
+}
+
+#[inline]
+fn mark_basename_slot_candidates(
+    index: &HashMap<String, Vec<u32>>,
+    view: &EventView<'_, '_>,
+    slot: u8,
+    event_fields_mask: u64,
+    buf: &mut String,
+    candidate_mask: &mut RuleBitSet,
+) {
+    if index.is_empty() {
+        return;
+    }
+    for_each_slot_index(view, slot, event_fields_mask, |idx| {
+        if fold_basename_into(buf, view.raw_at(idx)) {
+            mark_candidates(index, buf.as_str(), candidate_mask);
+        }
+    });
+}
+
+#[inline]
+fn mark_folded_slot_candidates(
+    index: &HashMap<String, Vec<u32>>,
+    view: &EventView<'_, '_>,
+    slot: u8,
+    event_fields_mask: u64,
+    buf: &mut String,
+    candidate_mask: &mut RuleBitSet,
+) {
+    if index.is_empty() {
+        return;
+    }
+    for_each_slot_index(view, slot, event_fields_mask, |idx| {
+        let raw = view.raw_at(idx).trim();
+        if !raw.is_empty() {
+            fold_str_into(buf, raw);
+            mark_candidates(index, buf.as_str(), candidate_mask);
+        }
+    });
+}
+
+fn push_discriminator_entries<K: Eq + std::hash::Hash>(
+    index: &mut HashMap<K, Vec<u32>>,
+    keys: Vec<K>,
+    rule_idx_u32: u32,
+) {
+    for key in keys {
+        index.entry(key).or_default().push(rule_idx_u32);
+    }
+}
+
+#[inline]
+fn eval_compiled_identifier(
+    compiled: &CompiledRule,
+    regex_map: &HashMap<String, regex::Regex>,
+    idx: usize,
+    view: &mut EventView,
+) -> bool {
+    if compiled.has_regex {
+        match_identifier_with_cache_on_view(&compiled.identifiers[idx], view, regex_map)
+    } else {
+        match_identifier_on_view(&compiled.identifiers[idx], view)
+    }
+}
+
+#[inline]
+fn eval_cached_identifier(
+    compiled: &CompiledRule,
+    regex_map: &HashMap<String, regex::Regex>,
+    id_state: &mut [u8],
+    view: &mut EventView,
+    idx: usize,
+) -> bool {
+    let cached = id_state[idx];
+    if cached == 1 {
+        false
+    } else if cached == 2 {
+        true
+    } else {
+        let res = eval_compiled_identifier(compiled, regex_map, idx, view);
+        id_state[idx] = if res { 2 } else { 1 };
+        res
+    }
 }
 
 impl SigmaEngine {
@@ -859,11 +961,7 @@ impl SigmaEngine {
     }
 
     #[inline(always)]
-    #[allow(
-        clippy::inline_always,
-        clippy::too_many_arguments,
-        clippy::too_many_lines
-    )]
+    #[allow(clippy::inline_always, clippy::too_many_arguments)]
     fn populate_candidate_mask(
         &self,
         view: &mut EventView,
@@ -900,82 +998,55 @@ impl SigmaEngine {
         }
 
         // 2. Image / Process binary basename
-        for_each_slot_index(view, 1, event_fields_mask, |idx| {
-            if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
-                let key = discriminator_buf.as_str();
-                if image_base_buf.is_empty() {
-                    image_base_buf.push_str(key);
-                }
-                if let Some(rules) = self.image_discriminator_index.get(key) {
-                    for &r in rules {
-                        candidate_mask.set(r as usize);
-                    }
-                }
-                if let Some(rules) = self.process_discriminator_index.get(key) {
-                    for &r in rules {
-                        candidate_mask.set(r as usize);
-                    }
-                }
-            }
-        });
+        mark_dual_basename_candidates(
+            &self.image_discriminator_index,
+            &self.process_discriminator_index,
+            view,
+            1,
+            event_fields_mask,
+            discriminator_buf,
+            image_base_buf,
+            candidate_mask,
+        );
 
-        // 3. OriginalFileName
-        for_each_slot_index(view, 4, event_fields_mask, |idx| {
-            if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
-                let key = discriminator_buf.as_str();
-                if orig_file_base_buf.is_empty() {
-                    orig_file_base_buf.push_str(key);
-                }
-                if image_base_buf.is_empty() {
-                    image_base_buf.push_str(key);
-                }
-                if let Some(rules) = self.image_discriminator_index.get(key) {
-                    for &r in rules {
-                        candidate_mask.set(r as usize);
-                    }
-                }
-                if let Some(rules) = self.process_discriminator_index.get(key) {
-                    for &r in rules {
-                        candidate_mask.set(r as usize);
-                    }
-                }
-            }
-        });
+        // 3. OriginalFileName (only populates `orig_file_base_buf`, never `image_base_buf`)
+        mark_dual_basename_candidates(
+            &self.image_discriminator_index,
+            &self.process_discriminator_index,
+            view,
+            4,
+            event_fields_mask,
+            discriminator_buf,
+            orig_file_base_buf,
+            candidate_mask,
+        );
 
         // 4. ParentImage
-        for_each_slot_index(view, 2, event_fields_mask, |idx| {
-            if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
-                let key = discriminator_buf.as_str();
-                if parent_image_base_buf.is_empty() {
-                    parent_image_base_buf.push_str(key);
-                }
-                if let Some(rules) = self.parent_image_discriminator_index.get(key) {
-                    for &r in rules {
-                        candidate_mask.set(r as usize);
-                    }
-                }
-                if let Some(rules) = self.process_discriminator_index.get(key) {
-                    for &r in rules {
-                        candidate_mask.set(r as usize);
-                    }
-                }
-            }
-        });
+        mark_dual_basename_candidates(
+            &self.parent_image_discriminator_index,
+            &self.process_discriminator_index,
+            view,
+            2,
+            event_fields_mask,
+            discriminator_buf,
+            parent_image_base_buf,
+            candidate_mask,
+        );
 
-        // 5. ImageLoaded (slot 39)
-        if !self.image_loaded_discriminator_index.is_empty() {
-            for_each_slot_index(view, 39, event_fields_mask, |idx| {
-                if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
-                    if let Some(rules) = self
-                        .image_loaded_discriminator_index
-                        .get(discriminator_buf.as_str())
-                    {
-                        for &r in rules {
-                            candidate_mask.set(r as usize);
-                        }
-                    }
-                }
-            });
+        // 5, 7, 9. Single-index basename discriminators
+        for (index, slot) in [
+            (&self.image_loaded_discriminator_index, 39u8),
+            (&self.pipe_name_discriminator_index, 28u8),
+            (&self.target_filename_discriminator_index, 18u8),
+        ] {
+            mark_basename_slot_candidates(
+                index,
+                view,
+                slot,
+                event_fields_mask,
+                discriminator_buf,
+                candidate_mask,
+            );
         }
 
         // 6. EventID (both canonical `eventid` and alias `event_id`)
@@ -983,127 +1054,110 @@ impl SigmaEngine {
             for field_name in ["eventid", "event_id"] {
                 if let Some(indices) = view.field_indices(field_name) {
                     for &idx in indices {
-                        if let Some(eid) = parse_ascii_u32(view.raw_at(idx)) {
-                            if let Some(rules) = self.event_id_discriminator_index.get(&eid) {
-                                for &r in rules {
-                                    candidate_mask.set(r as usize);
-                                }
-                            }
+                        if let Some(eid) = crate::discriminator::parse_event_id(view.raw_at(idx)) {
+                            mark_candidates(
+                                &self.event_id_discriminator_index,
+                                &eid,
+                                candidate_mask,
+                            );
                         }
                     }
                 }
             }
         }
 
-        // 7. PipeName (slot 28)
-        if !self.pipe_name_discriminator_index.is_empty() {
-            for_each_slot_index(view, 28, event_fields_mask, |idx| {
-                if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
-                    if let Some(rules) = self
-                        .pipe_name_discriminator_index
-                        .get(discriminator_buf.as_str())
-                    {
-                        for &r in rules {
-                            candidate_mask.set(r as usize);
-                        }
-                    }
-                }
-            });
+        // 8, 10, 11, 12. Single-index folded string discriminators
+        for (index, slot) in [
+            (&self.query_name_discriminator_index, 27u8),
+            (&self.description_discriminator_index, 16u8),
+            (&self.product_discriminator_index, 15u8),
+            (&self.company_discriminator_index, 14u8),
+        ] {
+            mark_folded_slot_candidates(
+                index,
+                view,
+                slot,
+                event_fields_mask,
+                discriminator_buf,
+                candidate_mask,
+            );
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::too_many_arguments)]
+    fn classify_candidate(
+        &self,
+        rule_idx: usize,
+        view: &mut EventView,
+        event_fields_mask: u64,
+        logsource: &EventLogsource<'_>,
+        bypass_bloom: bool,
+        image_base_buf: &str,
+        parent_image_base_buf: &str,
+        orig_file_base_buf: &str,
+    ) -> PrefilterOutcome {
+        let hot = &self.hot_data[rule_idx];
+
+        if !(logsource_ok(hot.cat_hash, logsource.cat_hash)
+            && logsource_ok(hot.prod_hash, logsource.prod_hash)
+            && logsource_ok(hot.svc_hash, logsource.svc_hash))
+        {
+            return PrefilterOutcome::RejectedLogsource;
         }
 
-        // 8. QueryName (slot 27)
-        if !self.query_name_discriminator_index.is_empty() {
-            for_each_slot_index(view, 27, event_fields_mask, |idx| {
-                let raw = view.raw_at(idx).trim();
-                if !raw.is_empty() {
-                    fold_str_into(discriminator_buf, raw);
-                    if let Some(rules) = self
-                        .query_name_discriminator_index
-                        .get(discriminator_buf.as_str())
-                    {
-                        for &r in rules {
-                            candidate_mask.set(r as usize);
-                        }
-                    }
-                }
-            });
+        if (hot.required_fields_mask & event_fields_mask) != hot.required_fields_mask {
+            return PrefilterOutcome::RejectedFields;
         }
 
-        // 9. TargetFilename (slot 18)
-        if !self.target_filename_discriminator_index.is_empty() {
-            for_each_slot_index(view, 18, event_fields_mask, |idx| {
-                if fold_basename_into(discriminator_buf, view.raw_at(idx)) {
-                    if let Some(rules) = self
-                        .target_filename_discriminator_index
-                        .get(discriminator_buf.as_str())
-                    {
-                        for &r in rules {
-                            candidate_mask.set(r as usize);
-                        }
-                    }
+        if !bypass_bloom && hot.bloom_field < 64 && !hot.mandatory_bloom.is_empty() {
+            if (event_fields_mask & (1u64 << hot.bloom_field)) == 0 {
+                return PrefilterOutcome::RejectedBloom;
+            }
+            let slot = view.canonical_slot(hot.bloom_field);
+            if slot != u32::MAX {
+                view.ensure_bloom(slot as usize);
+                let field_bloom = view.bloom_at(slot as usize);
+                if !hot.mandatory_bloom.is_subset_of(&field_bloom) {
+                    return PrefilterOutcome::RejectedBloom;
                 }
-            });
+            }
         }
 
-        // 10. Description (slot 16)
-        if !self.description_discriminator_index.is_empty() {
-            for_each_slot_index(view, 16, event_fields_mask, |idx| {
-                let raw = view.raw_at(idx).trim();
-                if !raw.is_empty() {
-                    fold_str_into(discriminator_buf, raw);
-                    if let Some(rules) = self
-                        .description_discriminator_index
-                        .get(discriminator_buf.as_str())
-                    {
-                        for &r in rules {
-                            candidate_mask.set(r as usize);
-                        }
-                    }
+        let feas = &self.rule_feasibility[rule_idx];
+        if !feas.checks.is_empty() {
+            let mut possible_mask = 0u32;
+            for (bit, check) in feas.checks.iter().enumerate() {
+                if eval_branch_check(
+                    check,
+                    view,
+                    event_fields_mask,
+                    image_base_buf,
+                    parent_image_base_buf,
+                    orig_file_base_buf,
+                ) {
+                    possible_mask |= 1 << bit;
                 }
-            });
+            }
+            if !rule_feasibility_passes(feas, possible_mask) {
+                return PrefilterOutcome::RejectedBranches;
+            }
         }
 
-        // 11. Product (slot 15)
-        if !self.product_discriminator_index.is_empty() {
-            for_each_slot_index(view, 15, event_fields_mask, |idx| {
-                let raw = view.raw_at(idx).trim();
-                if !raw.is_empty() {
-                    fold_str_into(discriminator_buf, raw);
-                    if let Some(rules) = self
-                        .product_discriminator_index
-                        .get(discriminator_buf.as_str())
-                    {
-                        for &r in rules {
-                            candidate_mask.set(r as usize);
-                        }
-                    }
-                }
-            });
+        if !self.rules[rule_idx].rule.logsource.matches(
+            logsource.category,
+            logsource.product,
+            logsource.service,
+        ) {
+            return PrefilterOutcome::RejectedColdLogsource;
         }
 
-        // 12. Company (slot 14)
-        if !self.company_discriminator_index.is_empty() {
-            for_each_slot_index(view, 14, event_fields_mask, |idx| {
-                let raw = view.raw_at(idx).trim();
-                if !raw.is_empty() {
-                    fold_str_into(discriminator_buf, raw);
-                    if let Some(rules) = self
-                        .company_discriminator_index
-                        .get(discriminator_buf.as_str())
-                    {
-                        for &r in rules {
-                            candidate_mask.set(r as usize);
-                        }
-                    }
-                }
-            });
-        }
+        PrefilterOutcome::Passed
     }
 
     /// Returns `(candidates, passed_logsource, passed_fields, passed_bloom, passed_branches, passed_cold_logsource)` for diagnostic analysis.
     #[doc(hidden)]
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn profile_candidate_funnel(
         &self,
         event: &HashMap<String, String>,
@@ -1127,29 +1181,14 @@ impl SigmaEngine {
             let enriched = self.field_mapping.enrich_event_cow(event);
             let mut view = EventView::from_scratch_and_map(event_scratch, enriched.as_ref());
             let event_fields_mask = view.present_fields_mask();
-
-            let event_category = enriched
-                .get("event_category")
-                .or_else(|| enriched.get("category"))
-                .map(String::as_str);
-            let event_product = enriched
-                .get("event_product")
-                .or_else(|| enriched.get("product"))
-                .map(String::as_str);
-            let event_service = enriched
-                .get("event_service")
-                .or_else(|| enriched.get("service"))
-                .map(String::as_str);
-            let event_cat_hash = event_category.map_or(0, hash_logsource);
-            let event_prod_hash = event_product.map_or(0, hash_logsource);
-            let event_svc_hash = event_service.map_or(0, hash_logsource);
+            let logsource = extract_event_logsource(&view);
 
             self.populate_candidate_mask(
                 &mut view,
                 event_fields_mask,
-                event_cat_hash,
-                event_prod_hash,
-                event_svc_hash,
+                logsource.cat_hash,
+                logsource.prod_hash,
+                logsource.svc_hash,
                 discriminator_buf,
                 image_base_buf,
                 parent_image_base_buf,
@@ -1166,65 +1205,43 @@ impl SigmaEngine {
 
             for rule_idx in candidate_mask.iter_set_bits() {
                 candidates += 1;
-                let hot = &self.hot_data[rule_idx];
-                if !(logsource_ok(hot.cat_hash, event_cat_hash)
-                    && logsource_ok(hot.prod_hash, event_prod_hash)
-                    && logsource_ok(hot.svc_hash, event_svc_hash))
-                {
-                    continue;
-                }
-                passed_logsource += 1;
-
-                if (hot.required_fields_mask & event_fields_mask) != hot.required_fields_mask {
-                    continue;
-                }
-                passed_fields += 1;
-
-                if hot.bloom_field != 255 && !hot.mandatory_bloom.is_empty() {
-                    if (event_fields_mask & (1u64 << hot.bloom_field)) == 0 {
-                        continue;
+                match self.classify_candidate(
+                    rule_idx,
+                    &mut view,
+                    event_fields_mask,
+                    &logsource,
+                    false,
+                    image_base_buf.as_str(),
+                    parent_image_base_buf.as_str(),
+                    orig_file_base_buf.as_str(),
+                ) {
+                    PrefilterOutcome::RejectedLogsource => {}
+                    PrefilterOutcome::RejectedFields => {
+                        passed_logsource += 1;
                     }
-                    let slot = view.canonical_slot(hot.bloom_field);
-                    if slot != u32::MAX {
-                        view.ensure_bloom(slot as usize);
-                        let field_bloom = view.bloom_at(slot as usize);
-                        if !hot.mandatory_bloom.is_subset_of(&field_bloom) {
-                            continue;
-                        }
+                    PrefilterOutcome::RejectedBloom => {
+                        passed_logsource += 1;
+                        passed_fields += 1;
                     }
-                }
-                passed_bloom += 1;
-
-                let feas = &self.rule_feasibility[rule_idx];
-                if !feas.checks.is_empty() {
-                    let mut possible_mask = 0u32;
-                    for (bit, check) in feas.checks.iter().enumerate() {
-                        if eval_branch_check(
-                            check,
-                            &mut view,
-                            event_fields_mask,
-                            image_base_buf.as_str(),
-                            parent_image_base_buf.as_str(),
-                            orig_file_base_buf.as_str(),
-                        ) {
-                            possible_mask |= 1 << bit;
-                        }
+                    PrefilterOutcome::RejectedBranches => {
+                        passed_logsource += 1;
+                        passed_fields += 1;
+                        passed_bloom += 1;
                     }
-                    if !rule_feasibility_passes(feas, possible_mask) {
-                        continue;
+                    PrefilterOutcome::RejectedColdLogsource => {
+                        passed_logsource += 1;
+                        passed_fields += 1;
+                        passed_bloom += 1;
+                        passed_branches += 1;
+                    }
+                    PrefilterOutcome::Passed => {
+                        passed_logsource += 1;
+                        passed_fields += 1;
+                        passed_bloom += 1;
+                        passed_branches += 1;
+                        passed_cold_logsource += 1;
                     }
                 }
-                passed_branches += 1;
-
-                let compiled = &self.rules[rule_idx];
-                if !compiled
-                    .rule
-                    .logsource
-                    .matches(event_category, event_product, event_service)
-                {
-                    continue;
-                }
-                passed_cold_logsource += 1;
             }
 
             (
@@ -1260,29 +1277,14 @@ impl SigmaEngine {
             let enriched = self.field_mapping.enrich_event_cow(event);
             let mut view = EventView::from_scratch_and_map(event_scratch, enriched.as_ref());
             let event_fields_mask = view.present_fields_mask();
-
-            let event_category = enriched
-                .get("event_category")
-                .or_else(|| enriched.get("category"))
-                .map(String::as_str);
-            let event_product = enriched
-                .get("event_product")
-                .or_else(|| enriched.get("product"))
-                .map(String::as_str);
-            let event_service = enriched
-                .get("event_service")
-                .or_else(|| enriched.get("service"))
-                .map(String::as_str);
-            let event_cat_hash = event_category.map_or(0, hash_logsource);
-            let event_prod_hash = event_product.map_or(0, hash_logsource);
-            let event_svc_hash = event_service.map_or(0, hash_logsource);
+            let logsource = extract_event_logsource(&view);
 
             self.populate_candidate_mask(
                 &mut view,
                 event_fields_mask,
-                event_cat_hash,
-                event_prod_hash,
-                event_svc_hash,
+                logsource.cat_hash,
+                logsource.prod_hash,
+                logsource.svc_hash,
                 discriminator_buf,
                 image_base_buf,
                 parent_image_base_buf,
@@ -1292,47 +1294,18 @@ impl SigmaEngine {
 
             let mut survivors = Vec::new();
             for rule_idx in candidate_mask.iter_set_bits() {
-                let hot = &self.hot_data[rule_idx];
-                if !(logsource_ok(hot.cat_hash, event_cat_hash)
-                    && logsource_ok(hot.prod_hash, event_prod_hash)
-                    && logsource_ok(hot.svc_hash, event_svc_hash))
+                if self.classify_candidate(
+                    rule_idx,
+                    &mut view,
+                    event_fields_mask,
+                    &logsource,
+                    false,
+                    image_base_buf.as_str(),
+                    parent_image_base_buf.as_str(),
+                    orig_file_base_buf.as_str(),
+                ) != PrefilterOutcome::Passed
                 {
                     continue;
-                }
-                if (hot.required_fields_mask & event_fields_mask) != hot.required_fields_mask {
-                    continue;
-                }
-                if hot.bloom_field != 255 && !hot.mandatory_bloom.is_empty() {
-                    if (event_fields_mask & (1u64 << hot.bloom_field)) == 0 {
-                        continue;
-                    }
-                    let slot = view.canonical_slot(hot.bloom_field);
-                    if slot != u32::MAX {
-                        view.ensure_bloom(slot as usize);
-                        let field_bloom = view.bloom_at(slot as usize);
-                        if !hot.mandatory_bloom.is_subset_of(&field_bloom) {
-                            continue;
-                        }
-                    }
-                }
-                let feas = &self.rule_feasibility[rule_idx];
-                if !feas.checks.is_empty() {
-                    let mut possible_mask = 0u32;
-                    for (bit, check) in feas.checks.iter().enumerate() {
-                        if eval_branch_check(
-                            check,
-                            &mut view,
-                            event_fields_mask,
-                            image_base_buf.as_str(),
-                            parent_image_base_buf.as_str(),
-                            orig_file_base_buf.as_str(),
-                        ) {
-                            possible_mask |= 1 << bit;
-                        }
-                    }
-                    if !rule_feasibility_passes(feas, possible_mask) {
-                        continue;
-                    }
                 }
                 let rule_id_u32 = u32::try_from(rule_idx).unwrap_or(u32::MAX);
                 survivors.push((rule_id_u32, self.rules[rule_idx].rule.title.clone()));
@@ -1625,26 +1598,23 @@ impl SigmaEngine {
         let rule_idx = self.rules.len() - 1;
         let rule_idx_u32 = u32::try_from(rule_idx).expect("rule count fits in u32");
         if let Some(basenames) = image_discriminators {
-            for base in basenames {
-                self.image_discriminator_index
-                    .entry(base)
-                    .or_default()
-                    .push(rule_idx_u32);
-            }
+            push_discriminator_entries(
+                &mut self.image_discriminator_index,
+                basenames,
+                rule_idx_u32,
+            );
         } else if let Some(basenames) = parent_image_discriminators {
-            for base in basenames {
-                self.parent_image_discriminator_index
-                    .entry(base)
-                    .or_default()
-                    .push(rule_idx_u32);
-            }
+            push_discriminator_entries(
+                &mut self.parent_image_discriminator_index,
+                basenames,
+                rule_idx_u32,
+            );
         } else if let Some(basenames) = process_discriminators {
-            for base in basenames {
-                self.process_discriminator_index
-                    .entry(base)
-                    .or_default()
-                    .push(rule_idx_u32);
-            }
+            push_discriminator_entries(
+                &mut self.process_discriminator_index,
+                basenames,
+                rule_idx_u32,
+            );
         } else if let Some(discs) = multi_field_discriminators {
             for disc in discs {
                 match disc {
@@ -1681,40 +1651,31 @@ impl SigmaEngine {
                 }
             }
         } else if let Some(basenames) = image_loaded_discriminators {
-            for base in basenames {
-                self.image_loaded_discriminator_index
-                    .entry(base)
-                    .or_default()
-                    .push(rule_idx_u32);
-            }
+            push_discriminator_entries(
+                &mut self.image_loaded_discriminator_index,
+                basenames,
+                rule_idx_u32,
+            );
         } else if let Some(eids) = event_id_discriminators {
-            for eid in eids {
-                self.event_id_discriminator_index
-                    .entry(eid)
-                    .or_default()
-                    .push(rule_idx_u32);
-            }
+            push_discriminator_entries(&mut self.event_id_discriminator_index, eids, rule_idx_u32);
         } else if let Some(pipes) = pipe_name_discriminators {
-            for pipe in pipes {
-                self.pipe_name_discriminator_index
-                    .entry(pipe)
-                    .or_default()
-                    .push(rule_idx_u32);
-            }
+            push_discriminator_entries(
+                &mut self.pipe_name_discriminator_index,
+                pipes,
+                rule_idx_u32,
+            );
         } else if let Some(queries) = query_name_discriminators {
-            for query in queries {
-                self.query_name_discriminator_index
-                    .entry(query)
-                    .or_default()
-                    .push(rule_idx_u32);
-            }
+            push_discriminator_entries(
+                &mut self.query_name_discriminator_index,
+                queries,
+                rule_idx_u32,
+            );
         } else if let Some(files) = target_filename_discriminators {
-            for file in files {
-                self.target_filename_discriminator_index
-                    .entry(file)
-                    .or_default()
-                    .push(rule_idx_u32);
-            }
+            push_discriminator_entries(
+                &mut self.target_filename_discriminator_index,
+                files,
+                rule_idx_u32,
+            );
         } else {
             self.unconstrained_mask.set(rule_idx);
             if cat_hash == 0 && prod_hash == 0 && svc_hash == 0 {
@@ -1754,7 +1715,7 @@ impl SigmaEngine {
     pub fn evaluate_event_count(&self, event: &HashMap<String, String>) -> usize {
         EVAL_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            self.evaluate_event_inner(event, false, false, &mut scratch, &mut |_, _, _| {})
+            self.evaluate_event_inner(event, false, &mut scratch, |_| {})
         })
     }
 
@@ -1789,21 +1750,15 @@ impl SigmaEngine {
         let mut matches = Vec::new();
         EVAL_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            self.evaluate_event_inner(
-                event,
-                false,
-                true,
-                &mut scratch,
-                &mut |compiled, _id_results, _matched_conditions| {
-                    matches.push(RuleMatch {
-                        rule_id: &compiled.rule.id,
-                        rule_title: &compiled.rule.title,
-                        rule_level: compiled.rule.level,
-                        tags: &compiled.rule.tags,
-                        score: compiled.rule.level.to_score(),
-                    });
-                },
-            );
+            self.evaluate_event_inner(event, true, &mut scratch, |compiled| {
+                matches.push(RuleMatch {
+                    rule_id: &compiled.rule.id,
+                    rule_title: &compiled.rule.title,
+                    rule_level: compiled.rule.level,
+                    tags: &compiled.rule.tags,
+                    score: compiled.rule.level.to_score(),
+                });
+            });
         });
         matches
     }
@@ -1821,39 +1776,27 @@ impl SigmaEngine {
     ) {
         EVAL_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            self.evaluate_event_inner(
-                event,
-                false,
-                false,
-                &mut scratch,
-                &mut |compiled, _id_results, _matched_conditions| {
-                    matches.push(RuleMatch {
-                        rule_id: &compiled.rule.id,
-                        rule_title: &compiled.rule.title,
-                        rule_level: compiled.rule.level,
-                        tags: &compiled.rule.tags,
-                        score: compiled.rule.level.to_score(),
-                    });
-                },
-            );
+            self.evaluate_event_inner(event, false, &mut scratch, |compiled| {
+                matches.push(RuleMatch {
+                    rule_id: &compiled.rule.id,
+                    rule_title: &compiled.rule.title,
+                    rule_level: compiled.rule.level,
+                    tags: &compiled.rule.tags,
+                    score: compiled.rule.level.to_score(),
+                });
+            });
         });
     }
 
     /// Shared single-event evaluation loop.
-    ///
-    /// When `collect_details` is false, skips `matched_conditions` accumulation
-    /// and never invokes `on_match`.
-    #[allow(clippy::type_complexity, clippy::too_many_lines)]
     fn evaluate_event_inner<'a>(
         &'a self,
         event: &HashMap<String, String>,
-        collect_details: bool,
         bypass_bloom: bool,
         scratch: &mut EvalScratch,
-        on_match: &mut dyn FnMut(&'a CompiledRule, &[bool], &[usize]),
+        mut on_match: impl FnMut(&'a CompiledRule),
     ) -> usize {
         let EvalScratch {
-            id_results,
             id_state,
             candidate_mask,
             discriminator_buf,
@@ -1861,7 +1804,6 @@ impl SigmaEngine {
             parent_image_base_buf,
             orig_file_base_buf,
             event_scratch,
-            matched_conditions,
         } = scratch;
 
         image_base_buf.clear();
@@ -1879,34 +1821,16 @@ impl SigmaEngine {
             view.set_bypass_bloom(true);
         }
         let event_fields_mask = view.present_fields_mask();
-
-        // Resolve event logsource strings once; hash them for O(1) integer
-        // comparison in the hot loop. hash == 0 means "field absent in event"
-        // — fails any non-wildcard rule check.
-        let event_category = enriched
-            .get("event_category")
-            .or_else(|| enriched.get("category"))
-            .map(String::as_str);
-        let event_product = enriched
-            .get("event_product")
-            .or_else(|| enriched.get("product"))
-            .map(String::as_str);
-        let event_service = enriched
-            .get("event_service")
-            .or_else(|| enriched.get("service"))
-            .map(String::as_str);
-        let event_cat_hash = event_category.map_or(0, hash_logsource);
-        let event_prod_hash = event_product.map_or(0, hash_logsource);
-        let event_svc_hash = event_service.map_or(0, hash_logsource);
+        let logsource = extract_event_logsource(&view);
 
         let mut matches = 0usize;
 
         self.populate_candidate_mask(
             &mut view,
             event_fields_mask,
-            event_cat_hash,
-            event_prod_hash,
-            event_svc_hash,
+            logsource.cat_hash,
+            logsource.prod_hash,
+            logsource.svc_hash,
             discriminator_buf,
             image_base_buf,
             parent_image_base_buf,
@@ -1915,275 +1839,50 @@ impl SigmaEngine {
         );
 
         for rule_idx in candidate_mask.iter_set_bits() {
-            // ── Hot prefilter: 64-byte cacheline-aligned RuleHotData ──────────────────
-            // 1,000 entries × 64 bytes = 64 KB — single cache line per rule, no splits.
-            // The full CompiledRule (200-500+ bytes) is only dereferenced below
-            // when a rule passes BOTH prefilters (typically < 1% of candidates).
-            let hot = &self.hot_data[rule_idx];
-
-            // Logsource check: 3 integer comparisons (vs. Option<String> chain)
-            if !(logsource_ok(hot.cat_hash, event_cat_hash)
-                && logsource_ok(hot.prod_hash, event_prod_hash)
-                && logsource_ok(hot.svc_hash, event_svc_hash))
+            if self.classify_candidate(
+                rule_idx,
+                &mut view,
+                event_fields_mask,
+                &logsource,
+                bypass_bloom,
+                image_base_buf.as_str(),
+                parent_image_base_buf.as_str(),
+                orig_file_base_buf.as_str(),
+            ) != PrefilterOutcome::Passed
             {
                 continue;
             }
 
-            // Field-presence check: skip rules requiring fields absent from the event
-            if (hot.required_fields_mask & event_fields_mask) != hot.required_fields_mask {
-                continue;
-            }
-
-            // Mandatory Needle Bloom Filter: 4-instruction bitwise subset rejection
-            if !bypass_bloom && hot.bloom_field != 255 && !hot.mandatory_bloom.is_empty() {
-                if (event_fields_mask & (1u64 << hot.bloom_field)) == 0 {
-                    continue;
-                }
-                let slot = view.canonical_slot(hot.bloom_field);
-                if slot != u32::MAX {
-                    view.ensure_bloom(slot as usize);
-                    let field_bloom = view.bloom_at(slot as usize);
-                    if !hot.mandatory_bloom.is_subset_of(&field_bloom) {
-                        continue;
-                    }
-                }
-            }
-
-            // Branch Feasibility Filter: skip rules where all positive branches are impossible
-            let feas = &self.rule_feasibility[rule_idx];
-            if !feas.checks.is_empty() {
-                let mut possible_mask = 0u32;
-                for (bit, check) in feas.checks.iter().enumerate() {
-                    if eval_branch_check(
-                        check,
-                        &mut view,
-                        event_fields_mask,
-                        image_base_buf.as_str(),
-                        parent_image_base_buf.as_str(),
-                        orig_file_base_buf.as_str(),
-                    ) {
-                        possible_mask |= 1 << bit;
-                    }
-                }
-                if !rule_feasibility_passes(feas, possible_mask) {
-                    continue;
-                }
-            }
-
-            // ── Cold path: full evaluation (only when both hot filters pass) ──────
+            // ── Cold path: full evaluation (only when all prefilters pass) ────
             let compiled = &self.rules[rule_idx];
-
-            // Logsource string recheck: the hot loop compared 32-bit FNV-1a
-            // hashes, which can collide. Confirm with the real strings before
-            // evaluating — a collision must not route an event to the wrong
-            // rule. Runs only for rules that already passed both prefilters,
-            // so the cost is off the hot path.
-            if !compiled
-                .rule
-                .logsource
-                .matches(event_category, event_product, event_service)
-            {
-                continue;
-            }
+            let regex_map = &self.rule_regex_maps[rule_idx];
 
             // Lazy condition evaluation:
             // Evaluates identifiers on demand with caching, short-circuiting as soon
             // as boolean AST branches (AND/OR) are determined.
-            if collect_details {
-                match &compiled.condition {
-                    CompiledCondition::Single(idx) => {
-                        let is_hit = if compiled.has_regex {
-                            match_identifier_with_cache_on_view(
-                                &compiled.identifiers[*idx],
-                                &mut view,
-                                &self.rule_regex_maps[rule_idx],
-                            )
-                        } else {
-                            match_identifier_on_view(&compiled.identifiers[*idx], &mut view)
-                        };
-
-                        if is_hit {
-                            matches += 1;
-                            EvalScratch::reset_vec_state(id_state, compiled.identifiers.len());
-                            id_state[*idx] = 2;
-                            EvalScratch::reset_vec_results(id_results, compiled.identifiers.len());
-                            for i in 0..compiled.identifiers.len() {
-                                id_results[i] = id_state[i] == 2;
-                            }
-                            on_match(compiled, id_results, &[0]);
-                        }
-                    }
-                    CompiledCondition::Tape(tape) => {
-                        EvalScratch::reset_vec_state(id_state, compiled.identifiers.len());
-                        matched_conditions.clear();
-
-                        {
-                            let mut eval_ident = |idx: usize| -> bool {
-                                let cached = id_state[idx];
-                                if cached == 1 {
-                                    false
-                                } else if cached == 2 {
-                                    true
-                                } else {
-                                    let res = if compiled.has_regex {
-                                        match_identifier_with_cache_on_view(
-                                            &compiled.identifiers[idx],
-                                            &mut view,
-                                            &self.rule_regex_maps[rule_idx],
-                                        )
-                                    } else {
-                                        match_identifier_on_view(
-                                            &compiled.identifiers[idx],
-                                            &mut view,
-                                        )
-                                    };
-                                    id_state[idx] = if res { 2 } else { 1 };
-                                    res
-                                }
-                            };
-
-                            if tape.evaluate(&mut eval_ident) {
-                                matched_conditions.push(0);
-                                // For matching rules only, ensure any remaining identifiers are evaluated
-                                // so RuleMatch details contain all matched identifiers.
-                                for idx in 0..compiled.identifiers.len() {
-                                    let _ = eval_ident(idx);
-                                }
-                            }
-                        }
-
-                        if !matched_conditions.is_empty() {
-                            matches += 1;
-                            EvalScratch::reset_vec_results(id_results, compiled.identifiers.len());
-                            for idx in 0..compiled.identifiers.len() {
-                                id_results[idx] = id_state[idx] == 2;
-                            }
-                            on_match(compiled, id_results, matched_conditions);
-                        }
-                    }
-                    CompiledCondition::MultiTape(tapes) => {
-                        EvalScratch::reset_vec_state(id_state, compiled.identifiers.len());
-                        matched_conditions.clear();
-
-                        {
-                            let mut eval_ident = |idx: usize| -> bool {
-                                let cached = id_state[idx];
-                                if cached == 1 {
-                                    false
-                                } else if cached == 2 {
-                                    true
-                                } else {
-                                    let res = if compiled.has_regex {
-                                        match_identifier_with_cache_on_view(
-                                            &compiled.identifiers[idx],
-                                            &mut view,
-                                            &self.rule_regex_maps[rule_idx],
-                                        )
-                                    } else {
-                                        match_identifier_on_view(
-                                            &compiled.identifiers[idx],
-                                            &mut view,
-                                        )
-                                    };
-                                    id_state[idx] = if res { 2 } else { 1 };
-                                    res
-                                }
-                            };
-
-                            for (cond_idx, tape) in tapes.iter().enumerate() {
-                                if tape.evaluate(&mut eval_ident) {
-                                    matched_conditions.push(cond_idx);
-                                }
-                            }
-
-                            if !matched_conditions.is_empty() {
-                                // For matching rules only, ensure any remaining identifiers are evaluated
-                                // so RuleMatch details contain all matched identifiers.
-                                for idx in 0..compiled.identifiers.len() {
-                                    let _ = eval_ident(idx);
-                                }
-                            }
-                        }
-
-                        if !matched_conditions.is_empty() {
-                            matches += 1;
-                            EvalScratch::reset_vec_results(id_results, compiled.identifiers.len());
-                            for idx in 0..compiled.identifiers.len() {
-                                id_results[idx] = id_state[idx] == 2;
-                            }
-                            on_match(compiled, id_results, matched_conditions);
-                        }
-                    }
+            let rule_matched = match &compiled.condition {
+                CompiledCondition::Single(idx) => {
+                    eval_compiled_identifier(compiled, regex_map, *idx, &mut view)
                 }
-            } else {
-                let rule_matched = match &compiled.condition {
-                    CompiledCondition::Single(idx) => {
-                        if compiled.has_regex {
-                            match_identifier_with_cache_on_view(
-                                &compiled.identifiers[*idx],
-                                &mut view,
-                                &self.rule_regex_maps[rule_idx],
-                            )
-                        } else {
-                            match_identifier_on_view(&compiled.identifiers[*idx], &mut view)
-                        }
-                    }
-                    CompiledCondition::Tape(tape) => {
-                        EvalScratch::reset_vec_state(id_state, compiled.identifiers.len());
-                        let mut eval_ident = |idx: usize| -> bool {
-                            let cached = id_state[idx];
-                            if cached == 1 {
-                                false
-                            } else if cached == 2 {
-                                true
-                            } else {
-                                let res = if compiled.has_regex {
-                                    match_identifier_with_cache_on_view(
-                                        &compiled.identifiers[idx],
-                                        &mut view,
-                                        &self.rule_regex_maps[rule_idx],
-                                    )
-                                } else {
-                                    match_identifier_on_view(&compiled.identifiers[idx], &mut view)
-                                };
-                                id_state[idx] = if res { 2 } else { 1 };
-                                res
-                            }
-                        };
-
-                        tape.evaluate(&mut eval_ident)
-                    }
-                    CompiledCondition::MultiTape(tapes) => {
-                        EvalScratch::reset_vec_state(id_state, compiled.identifiers.len());
-                        let mut eval_ident = |idx: usize| -> bool {
-                            let cached = id_state[idx];
-                            if cached == 1 {
-                                false
-                            } else if cached == 2 {
-                                true
-                            } else {
-                                let res = if compiled.has_regex {
-                                    match_identifier_with_cache_on_view(
-                                        &compiled.identifiers[idx],
-                                        &mut view,
-                                        &self.rule_regex_maps[rule_idx],
-                                    )
-                                } else {
-                                    match_identifier_on_view(&compiled.identifiers[idx], &mut view)
-                                };
-                                id_state[idx] = if res { 2 } else { 1 };
-                                res
-                            }
-                        };
-
-                        tapes.iter().any(|t| t.evaluate(&mut eval_ident))
-                    }
-                };
-
-                if rule_matched {
-                    matches += 1;
-                    on_match(compiled, &[], &[]);
+                CompiledCondition::Tape(tape) => {
+                    EvalScratch::reset_vec_state(id_state, compiled.identifiers.len());
+                    let mut eval_ident = |idx: usize| {
+                        eval_cached_identifier(compiled, regex_map, id_state, &mut view, idx)
+                    };
+                    tape.evaluate(&mut eval_ident)
                 }
+                CompiledCondition::MultiTape(tapes) => {
+                    EvalScratch::reset_vec_state(id_state, compiled.identifiers.len());
+                    let mut eval_ident = |idx: usize| {
+                        eval_cached_identifier(compiled, regex_map, id_state, &mut view, idx)
+                    };
+                    tapes.iter().any(|t| t.evaluate(&mut eval_ident))
+                }
+            };
+
+            if rule_matched {
+                matches += 1;
+                on_match(compiled);
             }
         }
 

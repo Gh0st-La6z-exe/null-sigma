@@ -343,7 +343,6 @@ impl<'a, 's> EventView<'a, 's> {
     ///
     /// Short-circuits and returns `true` as soon as `f(idx)` returns `true`;
     /// returns `false` if absent or `f` returns `false` for all indices.
-    #[allow(dead_code)] // Consumed by engine.rs multi-alias slot traversal
     #[inline]
     pub(crate) fn for_each_slot_index_or<F>(&self, bit: u8, fallback_folded: &str, mut f: F) -> bool
     where
@@ -386,7 +385,6 @@ impl<'a, 's> EventView<'a, 's> {
     /// or for `field_folded` when `bit` is `None` (or `>= 64`).
     ///
     /// Avoids heap allocation when `<= 8` indices are present by returning a slice into `stack`.
-    #[allow(dead_code)] // Consumed by engine.rs / matcher.rs multi-alias index collection
     #[inline]
     #[must_use]
     pub(crate) fn collect_slot_indices<'b>(

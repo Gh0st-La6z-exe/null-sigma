@@ -107,23 +107,13 @@ fn resolve_condition_indices<'b>(
         *heap_indices = (0..total).collect();
         return heap_indices.as_slice();
     }
-    if let Some(bit) = condition.field_bit {
-        let slot_idx = view.canonical_slot(bit);
-        if slot_idx != u32::MAX {
-            stack_indices[0] = slot_idx as usize;
-            return &stack_indices[..1];
-        }
-    }
     let field_folded = condition_field_folded(condition);
-    let Some(stored) = view.field_indices(&field_folded) else {
-        return &[];
-    };
-    if stored.len() <= 8 {
-        stack_indices[..stored.len()].copy_from_slice(stored);
-        return &stack_indices[..stored.len()];
-    }
-    *heap_indices = stored.to_vec();
-    heap_indices.as_slice()
+    view.collect_slot_indices(
+        condition.field_bit,
+        &field_folded,
+        stack_indices,
+        heap_indices,
+    )
 }
 
 /// Internal fast path that evaluates one field condition against a pre-built
