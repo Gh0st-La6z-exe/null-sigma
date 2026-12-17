@@ -1522,16 +1522,16 @@ impl SigmaEngine {
             crate::discriminator::compute_rule_mandatory_bloom(&conditions, &identifiers);
         let feasibility = crate::discriminator::compute_rule_feasibility(&conditions, &identifiers);
 
-        let ident_index: HashMap<String, usize> = identifiers
+        let ident_index: std::collections::BTreeMap<&str, usize> = identifiers
             .iter()
             .enumerate()
-            .map(|(idx, ident)| (ident.name.clone(), idx))
+            .map(|(idx, ident)| (ident.name.as_str(), idx))
             .collect();
 
         let resolved_conditions: Vec<ResolvedConditionNode> = conditions
             .iter()
-            .filter_map(|c| c.resolve_indices(&ident_index))
-            .collect();
+            .map(|c| c.resolve_indices_checked(&ident_index))
+            .collect::<Result<Vec<_>, _>>()?;
 
         if identifiers.len() > crate::condition::MAX_RULE_IDENTIFIERS {
             return Err(EngineError::Compile(
@@ -1957,27 +1957,65 @@ fn finalize_identifiers(
     for ident in identifiers {
         for group in &mut ident.groups {
             for cond in &mut group.conditions {
-                if cond.modifiers.iter().any(ValueModifier::is_transform) {
+                let is_regex = cond.modifiers.contains(&ValueModifier::Regex);
+                let is_fieldref = cond.modifiers.contains(&ValueModifier::FieldRef);
+                let is_exists = cond.modifiers.contains(&ValueModifier::Exists);
+                let is_cidr = cond.modifiers.contains(&ValueModifier::Cidr);
+                let is_numeric = cond.modifiers.iter().any(|m| {
+                    matches!(
+                        m,
+                        ValueModifier::Gt
+                            | ValueModifier::Gte
+                            | ValueModifier::Lt
+                            | ValueModifier::Lte
+                    )
+                });
+                let is_base64 = cond
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m, ValueModifier::Base64 | ValueModifier::Base64Offset));
+                let require_all = cond.modifiers.contains(&ValueModifier::All);
+                let has_expanding_transform = cond
+                    .modifiers
+                    .iter()
+                    .any(|m| matches!(m, ValueModifier::Windash | ValueModifier::Base64Offset));
+                let has_transform_mod = !is_regex
+                    && !is_fieldref
+                    && !is_exists
+                    && !is_cidr
+                    && !is_numeric
+                    && cond.modifiers.iter().any(ValueModifier::is_transform);
+
+                // Expanding transforms (`Windash`, `Base64Offset`) combined with `|all`
+                // must preserve per-item variant grouping at match time instead of
+                // flattening into a single conjunction. Non-expanding transforms and
+                // non-`all` transforms are baked into `cond.values` while keeping
+                // `cond.modifiers` intact.
+                let keep_runtime_transforms =
+                    has_transform_mod && require_all && has_expanding_transform;
+                if has_transform_mod && !keep_runtime_transforms {
                     let transformed =
                         crate::matcher::apply_transforms(&cond.values, &cond.modifiers);
                     cond.values = transformed.into_owned();
-                    cond.modifiers.retain(|m| !m.is_transform());
                 }
                 cond.field_folded = fold_key(&cond.field);
                 cond.field_bit = crate::field_mask::field_bit(&cond.field_folded);
-                cond.values_folded = cond
-                    .values
-                    .iter()
-                    .map(|value| match value {
-                        crate::types::SigmaValue::String(s) => Some(fold_value(s)),
-                        crate::types::SigmaValue::Integer(i) => Some(i.to_string()),
-                        crate::types::SigmaValue::Float(f) => Some(f.to_string()),
-                        crate::types::SigmaValue::Boolean(b) => Some(b.to_string()),
-                        crate::types::SigmaValue::Null => Some(String::new()),
-                    })
-                    .collect();
-                let is_regex = cond.modifiers.contains(&ValueModifier::Regex);
-                let has_transforms = cond.modifiers.iter().any(ValueModifier::is_transform);
+                cond.values_folded =
+                    if keep_runtime_transforms || is_base64 || is_regex || is_fieldref {
+                        vec![None; cond.values.len()]
+                    } else {
+                        cond.values
+                            .iter()
+                            .map(|value| match value {
+                                crate::types::SigmaValue::String(s) => Some(fold_value(s)),
+                                crate::types::SigmaValue::Integer(i) => Some(i.to_string()),
+                                crate::types::SigmaValue::Float(f) => Some(f.to_string()),
+                                crate::types::SigmaValue::Boolean(b) => Some(b.to_string()),
+                                crate::types::SigmaValue::Null => Some(String::new()),
+                            })
+                            .collect()
+                    };
+                let has_transforms = keep_runtime_transforms;
                 let has_regex_flags = crate::matcher::has_regex_flag_modifiers(&cond.modifiers);
 
                 let mut cache_vec = Vec::with_capacity(cond.values.len());
@@ -1985,49 +2023,47 @@ fn finalize_identifiers(
                     if is_regex {
                         let mut vmc = ValueMatchCache::default();
                         let pattern = val.as_str_lossy();
-                        if !pattern.is_empty() {
-                            if pattern.len() > limits.max_regex_pattern_bytes {
-                                return Err(EngineError::RegexTooLarge {
-                                    pattern_bytes: pattern.len(),
-                                    max_bytes: limits.max_regex_pattern_bytes,
-                                });
-                            }
-                            let full =
-                                crate::matcher::regex_pattern_with_flags(&pattern, &cond.modifiers);
-                            let key = if has_regex_flags {
-                                full.clone()
-                            } else {
-                                pattern.clone()
-                            };
-                            let compiled = if let Some(existing) = regex_map.get(&key) {
-                                existing.clone()
-                            } else {
-                                match regex::RegexBuilder::new(&full)
-                                    .size_limit(limits.max_regex_size_limit)
-                                    .build()
-                                {
-                                    Ok(re) => {
-                                        regex_map.insert(key, re.clone());
-                                        re
-                                    }
-                                    Err(regex::Error::CompiledTooBig(size)) => {
-                                        return Err(EngineError::RegexTooLarge {
-                                            pattern_bytes: size,
-                                            max_bytes: limits.max_regex_size_limit,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        return Err(EngineError::InvalidRegex {
-                                            pattern,
-                                            error: e.to_string(),
-                                        });
-                                    }
-                                }
-                            };
-                            vmc.regex = Some(compiled);
+                        if pattern.len() > limits.max_regex_pattern_bytes {
+                            return Err(EngineError::RegexTooLarge {
+                                pattern_bytes: pattern.len(),
+                                max_bytes: limits.max_regex_pattern_bytes,
+                            });
                         }
+                        let full =
+                            crate::matcher::regex_pattern_with_flags(&pattern, &cond.modifiers);
+                        let key = if has_regex_flags {
+                            full.clone()
+                        } else {
+                            pattern.clone()
+                        };
+                        let compiled = if let Some(existing) = regex_map.get(&key) {
+                            existing.clone()
+                        } else {
+                            match regex::RegexBuilder::new(&full)
+                                .size_limit(limits.max_regex_size_limit)
+                                .build()
+                            {
+                                Ok(re) => {
+                                    regex_map.insert(key, re.clone());
+                                    re
+                                }
+                                Err(regex::Error::CompiledTooBig(size)) => {
+                                    return Err(EngineError::RegexTooLarge {
+                                        pattern_bytes: size,
+                                        max_bytes: limits.max_regex_size_limit,
+                                    });
+                                }
+                                Err(e) => {
+                                    return Err(EngineError::InvalidRegex {
+                                        pattern,
+                                        error: e.to_string(),
+                                    });
+                                }
+                            }
+                        };
+                        vmc.regex = Some(compiled);
                         cache_vec.push(vmc);
-                    } else if has_transforms {
+                    } else if has_transforms || is_base64 || is_fieldref {
                         cache_vec.push(ValueMatchCache::default());
                     } else {
                         cache_vec.push(
@@ -2039,10 +2075,15 @@ fn finalize_identifiers(
                     }
                 }
                 cond.values_match_cache = cache_vec;
-                cond.require_all = cond.modifiers.contains(&ValueModifier::All);
+                cond.require_all = require_all;
                 cond.has_transforms = has_transforms;
-                cond.needs_chars = !cond.has_transforms
-                    && cond.values_match_cache.iter().any(|c| c.tokens.is_some());
+                cond.needs_chars = if is_regex || is_base64 || is_fieldref {
+                    false
+                } else if cond.has_transforms {
+                    crate::matcher::condition_needs_char_cache(cond, &cond.values)
+                } else {
+                    cond.values_match_cache.iter().any(|c| c.tokens.is_some())
+                };
 
                 // Information-Theoretic Literal Ordering: For conjunctions (|all),
                 // test the longest / most selective value first to short-circuit immediately.
@@ -2055,8 +2096,12 @@ fn finalize_identifiers(
                         .map(|((v, vf), vmc)| (v, vf, vmc))
                         .collect();
                     zipped.sort_by(|a, b| {
-                        let len_a = a.1.as_deref().map_or(0, str::len);
-                        let len_b = b.1.as_deref().map_or(0, str::len);
+                        let len_a =
+                            a.1.as_deref()
+                                .map_or_else(|| a.0.as_str().map_or(0, str::len), str::len);
+                        let len_b =
+                            b.1.as_deref()
+                                .map_or_else(|| b.0.as_str().map_or(0, str::len), str::len);
                         len_b.cmp(&len_a)
                     });
                     for (v, vf, vmc) in zipped {
@@ -2102,7 +2147,10 @@ fn compute_required_fields_mask(
             for group in &ident.groups {
                 let mut group_mask: u64 = 0;
                 for cond in &group.conditions {
-                    if cond.field.is_empty() || cond.modifiers.contains(&ValueModifier::Exists) {
+                    if cond.field.is_empty()
+                        || cond.modifiers.contains(&ValueModifier::Exists)
+                        || crate::matcher::allows_null_on_absent(cond)
+                    {
                         continue;
                     }
                     if let Some(bit) = crate::field_mask::field_bit(&cond.field_folded) {

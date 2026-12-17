@@ -105,16 +105,6 @@ impl ConditionNode {
         }
     }
 
-    /// Resolve all identifier names in this condition AST to dense indices in `ident_index`.
-    #[must_use]
-    pub(crate) fn resolve_indices(
-        &self,
-        ident_index: &HashMap<String, usize>,
-    ) -> Option<ResolvedConditionNode> {
-        self.resolve_indices_with(&|name| ident_index.get(name).copied())
-            .ok()
-    }
-
     /// Resolve all identifier names in this condition AST to dense indices in
     /// `ident_index`, returning an explicit [`CompileError::UnknownIdentifier`]
     /// if any identifier name is absent.

@@ -108,12 +108,38 @@ fn resolve_condition_indices<'b>(
         return heap_indices.as_slice();
     }
     let field_folded = condition_field_folded(condition);
-    view.collect_slot_indices(
-        condition.field_bit,
-        &field_folded,
-        stack_indices,
-        heap_indices,
-    )
+    let field_bit = condition
+        .field_bit
+        .or_else(|| crate::field_mask::field_bit(&field_folded));
+    view.collect_slot_indices(field_bit, &field_folded, stack_indices, heap_indices)
+}
+
+/// True when `condition` can match an absent event field (e.g. `Field: null`
+/// or `Field: [null, "foo"]` without `|all`).
+#[must_use]
+pub(crate) fn allows_null_on_absent(condition: &FieldCondition) -> bool {
+    let has_excluded_modifier = condition.modifiers.iter().any(|m| {
+        matches!(
+            m,
+            ValueModifier::Exists
+                | ValueModifier::Regex
+                | ValueModifier::Cidr
+                | ValueModifier::Gt
+                | ValueModifier::Gte
+                | ValueModifier::Lt
+                | ValueModifier::Lte
+                | ValueModifier::FieldRef
+        )
+    });
+    if has_excluded_modifier {
+        return false;
+    }
+    let require_all = condition.require_all || condition.modifiers.contains(&ValueModifier::All);
+    if require_all {
+        !condition.values.is_empty() && condition.values.iter().all(|v| *v == SigmaValue::Null)
+    } else {
+        condition.values.contains(&SigmaValue::Null)
+    }
 }
 
 /// Internal fast path that evaluates one field condition against a pre-built
@@ -123,16 +149,24 @@ pub(crate) fn match_field_condition_on_view(
     condition: &FieldCondition,
     view: &mut EventView<'_, '_>,
 ) -> bool {
+    match_field_condition_impl(condition, view, None::<&HashMap<String, Regex>>)
+}
+
+#[allow(clippy::too_many_lines)]
+fn match_field_condition_impl<S2: BuildHasher>(
+    condition: &FieldCondition,
+    view: &mut EventView<'_, '_>,
+    regex_cache: Option<&HashMap<String, Regex, S2>>,
+) -> bool {
     // Special case: `exists` modifier checks field presence
     if condition.modifiers.contains(&ValueModifier::Exists) {
-        let field_folded = condition_field_folded(condition);
-        return handle_exists_on_view(condition, &field_folded, view);
+        return handle_exists_on_view(condition, view);
     }
 
-    // Single-cycle bitwise rejection for absent canonical fields
+    // Single-cycle bitwise rejection for absent canonical fields (unless `null` allows absent)
     if let Some(bit) = condition.field_bit {
-        if (view.present_fields_mask() & (1u64 << bit)) == 0 {
-            return false;
+        if usize::from(bit) < 64 && (view.present_fields_mask() & (1u64 << bit)) == 0 {
+            return allows_null_on_absent(condition);
         }
     }
 
@@ -141,85 +175,141 @@ pub(crate) fn match_field_condition_on_view(
         return handle_fieldref_on_view(condition, view);
     }
 
-    // Zero-allocation path: borrow directly when no transform modifiers (base64, wide, windash) are present (99.8% of conditions).
+    let has_regex = condition.modifiers.contains(&ValueModifier::Regex);
+    let require_all = condition.require_all || condition.modifiers.contains(&ValueModifier::All);
+    let has_expanding_transform = condition
+        .modifiers
+        .iter()
+        .any(|m| matches!(m, ValueModifier::Windash | ValueModifier::Base64Offset));
+    let per_item_transform_all = condition.has_transforms && require_all && has_expanding_transform;
+
+    // Zero-allocation path: borrow directly when no runtime transform expansion is needed.
     let (values_slice, use_precomputed_folds): (Cow<'_, [SigmaValue]>, bool) =
-        if condition.has_transforms {
+        if per_item_transform_all || !condition.has_transforms {
+            (Cow::Borrowed(&condition.values), !per_item_transform_all)
+        } else {
             let transformed = apply_transforms(&condition.values, &condition.modifiers);
             (transformed, false)
-        } else {
-            (Cow::Borrowed(&condition.values), true)
         };
 
-    let require_all = condition.require_all;
-    let needs_chars = if condition.values_match_cache.is_empty() {
-        condition_needs_char_cache(condition, &values_slice)
-    } else {
+    let is_case_sensitive = condition
+        .modifiers
+        .iter()
+        .any(|m| matches!(m, ValueModifier::Base64 | ValueModifier::Base64Offset));
+    let has_populated_cache = condition
+        .values_match_cache
+        .iter()
+        .any(ValueMatchCache::is_populated);
+    let needs_chars = if has_regex || is_case_sensitive {
+        false
+    } else if has_populated_cache && !condition.has_transforms {
         condition.needs_chars
+    } else {
+        condition_needs_char_cache(condition, &values_slice)
     };
 
     let mut stack_indices = [0usize; 8];
     let mut heap_indices = Vec::new();
     let indices = resolve_condition_indices(condition, view, &mut stack_indices, &mut heap_indices);
     if indices.is_empty() {
-        return false;
+        return allows_null_on_absent(condition);
     }
 
     let match_mode = compute_match_mode(&condition.modifiers);
 
     for &idx in indices {
-        prepare_view_value(view, idx, needs_chars);
-        let field = view.match_inputs(idx, needs_chars);
-
-        let matched = if require_all {
-            values_slice.iter().enumerate().all(|(v_idx, val)| {
-                let (sigma_folded, match_cache) = if use_precomputed_folds {
-                    (
-                        condition
-                            .values_folded
-                            .get(v_idx)
-                            .and_then(|v| v.as_deref()),
-                        condition
-                            .values_match_cache
-                            .get(v_idx)
-                            .filter(|c| c.is_populated()),
-                    )
-                } else {
-                    (None, None)
-                };
-                value_matches(
-                    val,
-                    sigma_folded,
-                    match_cache,
-                    field,
-                    match_mode,
-                    &condition.modifiers,
-                )
-            })
+        let matched = if has_regex {
+            let field_value = view.raw_at(idx);
+            let check = |(v_idx, val): (usize, &SigmaValue)| -> bool {
+                if use_precomputed_folds {
+                    if let Some(re) = condition
+                        .values_match_cache
+                        .get(v_idx)
+                        .and_then(|c| c.regex.as_ref())
+                    {
+                        return re.is_match(field_value);
+                    }
+                }
+                let pattern = val.as_str_lossy();
+                if let Some(cache) = regex_cache {
+                    let cached = if has_regex_flag_modifiers(&condition.modifiers) {
+                        cache.get(&regex_pattern_with_flags(&pattern, &condition.modifiers))
+                    } else {
+                        cache.get(&pattern)
+                    };
+                    if let Some(re) = cached {
+                        return re.is_match(field_value);
+                    }
+                }
+                regex_matches(&pattern, field_value, &condition.modifiers)
+            };
+            if require_all {
+                !values_slice.is_empty() && values_slice.iter().enumerate().all(check)
+            } else {
+                values_slice.iter().enumerate().any(check)
+            }
         } else {
-            values_slice.iter().enumerate().any(|(v_idx, val)| {
-                let (sigma_folded, match_cache) = if use_precomputed_folds {
-                    (
-                        condition
-                            .values_folded
-                            .get(v_idx)
-                            .and_then(|v| v.as_deref()),
-                        condition
-                            .values_match_cache
-                            .get(v_idx)
-                            .filter(|c| c.is_populated()),
+            if !is_case_sensitive {
+                prepare_view_value(view, idx, needs_chars);
+            }
+            let field = if is_case_sensitive {
+                FieldInputs {
+                    raw: view.raw_at(idx),
+                    folded: "",
+                    chars: None,
+                    bloom: crate::bloom::Bloom256::ALL_ONES,
+                }
+            } else {
+                view.match_inputs(idx, needs_chars)
+            };
+
+            if per_item_transform_all {
+                !condition.values.is_empty()
+                    && condition.values.iter().all(|orig_val| {
+                        let variants =
+                            apply_transforms(std::slice::from_ref(orig_val), &condition.modifiers);
+                        variants.iter().any(|variant| {
+                            value_matches(
+                                variant,
+                                None,
+                                None,
+                                field,
+                                match_mode,
+                                &condition.modifiers,
+                            )
+                        })
+                    })
+            } else {
+                let check = |(v_idx, val): (usize, &SigmaValue)| -> bool {
+                    let (sigma_folded, match_cache) = if use_precomputed_folds {
+                        (
+                            condition
+                                .values_folded
+                                .get(v_idx)
+                                .and_then(|v| v.as_deref()),
+                            condition
+                                .values_match_cache
+                                .get(v_idx)
+                                .filter(|c| c.is_populated()),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    value_matches(
+                        val,
+                        sigma_folded,
+                        match_cache,
+                        field,
+                        match_mode,
+                        &condition.modifiers,
                     )
-                } else {
-                    (None, None)
                 };
-                value_matches(
-                    val,
-                    sigma_folded,
-                    match_cache,
-                    field,
-                    match_mode,
-                    &condition.modifiers,
-                )
-            })
+                if require_all {
+                    !values_slice.is_empty() && values_slice.iter().enumerate().all(check)
+                } else {
+                    values_slice.iter().enumerate().any(check)
+                }
+            }
         };
         if matched {
             return true;
@@ -234,7 +324,10 @@ pub(crate) fn match_field_condition_on_view(
 /// Only active-wildcard (`*`/`?`) paths need chars. Escaped backslashes and
 /// pure literals use string ops via `ValueMatchCache::literal` — forcing a
 /// char cache for every Windows path (contains `\`) was a measured regression.
-fn condition_needs_char_cache(condition: &FieldCondition, transformed: &[SigmaValue]) -> bool {
+pub(crate) fn condition_needs_char_cache(
+    condition: &FieldCondition,
+    transformed: &[SigmaValue],
+) -> bool {
     if condition.modifiers.iter().any(|m| {
         matches!(
             m,
@@ -286,22 +379,13 @@ fn prepare_view_value(view: &mut EventView<'_, '_>, idx: usize, needs_chars: boo
 // Exists modifier
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[allow(dead_code)]
-fn handle_exists<S: BuildHasher>(
-    condition: &FieldCondition,
-    event: &HashMap<String, String, S>,
-) -> bool {
-    let mut view = EventView::from_map(event);
-    let field_folded = condition_field_folded(condition);
-    handle_exists_on_view(condition, &field_folded, &mut view)
-}
-
-fn handle_exists_on_view(
-    condition: &FieldCondition,
-    field_folded: &str,
-    view: &mut EventView<'_, '_>,
-) -> bool {
-    let field_present = view.has_field_folded(field_folded);
+fn handle_exists_on_view(condition: &FieldCondition, view: &EventView<'_, '_>) -> bool {
+    let field_present = if let Some(bit) = condition.field_bit {
+        usize::from(bit) < 64 && (view.present_fields_mask() & (1u64 << bit)) != 0
+    } else {
+        let field_folded = condition_field_folded(condition);
+        view.has_field_folded(&field_folded)
+    };
 
     // The `exists` modifier checks: does the field exist?
     // The value in the condition determines the expected state:
@@ -326,6 +410,29 @@ fn handle_exists_on_view(
 // FieldRef modifier
 // ─────────────────────────────────────────────────────────────────────────────
 
+fn compare_fieldref_pair(
+    view: &EventView<'_, '_>,
+    s_idx: usize,
+    r_idx: usize,
+    has_contains: bool,
+    has_startswith: bool,
+    has_endswith: bool,
+) -> bool {
+    // The referenced value is DATA, not a pattern — wildcards in event
+    // values must compare literally, so plain string ops are correct.
+    let subject_lower = view.folded_at(s_idx);
+    let referenced_lower = view.folded_at(r_idx);
+    if has_contains {
+        subject_lower.contains(referenced_lower)
+    } else if has_startswith {
+        subject_lower.starts_with(referenced_lower)
+    } else if has_endswith {
+        subject_lower.ends_with(referenced_lower)
+    } else {
+        subject_lower == referenced_lower
+    }
+}
+
 /// Handle the `fieldref` modifier: the condition value names ANOTHER event
 /// field, and the comparison runs between the two event fields' values
 /// (Sigma v2 spec). Match-type modifiers apply to the comparison:
@@ -337,71 +444,110 @@ fn handle_exists_on_view(
 ///
 /// Missing fields never match: if either the subject field or the referenced
 /// field is absent from the event, the condition is false.
-#[allow(dead_code)]
-fn handle_fieldref<S: BuildHasher>(
-    condition: &FieldCondition,
-    event: &HashMap<String, String, S>,
-) -> bool {
-    let mut view = EventView::from_map(event);
-    handle_fieldref_on_view(condition, &mut view)
-}
-
 fn handle_fieldref_on_view(condition: &FieldCondition, view: &mut EventView<'_, '_>) -> bool {
-    let subject_field = condition_field_folded(condition);
-    let subject_indices: Vec<usize> = match view.field_indices(subject_field.as_ref()) {
-        Some(indices) if !indices.is_empty() => indices.to_vec(),
-        _ => return false,
-    };
-    for &s_idx in &subject_indices {
+    if condition.values.is_empty() {
+        return false;
+    }
+
+    let mut subject_stack = [0usize; 8];
+    let mut subject_heap = Vec::new();
+    let subject_folded = condition_field_folded(condition);
+    let subject_bit = condition
+        .field_bit
+        .or_else(|| crate::field_mask::field_bit(&subject_folded));
+    let subject_indices = view.collect_slot_indices(
+        subject_bit,
+        &subject_folded,
+        &mut subject_stack,
+        &mut subject_heap,
+    );
+    if subject_indices.is_empty() {
+        return false;
+    }
+    for &s_idx in subject_indices {
         view.ensure_folded(s_idx);
     }
 
     let has_contains = condition.modifiers.contains(&ValueModifier::Contains);
     let has_startswith = condition.modifiers.contains(&ValueModifier::StartsWith);
     let has_endswith = condition.modifiers.contains(&ValueModifier::EndsWith);
-    let require_all = condition.modifiers.contains(&ValueModifier::All);
+    let require_all = condition.require_all || condition.modifiers.contains(&ValueModifier::All);
 
-    // Resolve all value indices per referenced field up-front and cache their folds,
-    // so multi-value / duplicate-key events are checked completely.
-    let mut referenced_groups: Vec<Vec<usize>> = Vec::with_capacity(condition.values.len());
-    for value in &condition.values {
-        let name_lower = fold_key(&value.as_str_lossy());
-        let r_indices = view
-            .field_indices(&name_lower)
-            .map(<[usize]>::to_vec)
-            .unwrap_or_default();
-        for &r_idx in &r_indices {
+    // Single referenced field fast path: strictly stack-allocated up to 8 indices.
+    if condition.values.len() == 1 {
+        let mut ref_stack = [0usize; 8];
+        let mut ref_heap = Vec::new();
+        let name_lower = fold_key(&condition.values[0].as_str_lossy());
+        let ref_bit = crate::field_mask::field_bit(&name_lower);
+        let r_indices =
+            view.collect_slot_indices(ref_bit, &name_lower, &mut ref_stack, &mut ref_heap);
+        if r_indices.is_empty() {
+            return false;
+        }
+        for &r_idx in r_indices {
             view.ensure_folded(r_idx);
         }
-        referenced_groups.push(r_indices);
+        return subject_indices.iter().any(|&s_idx| {
+            r_indices.iter().any(|&r_idx| {
+                compare_fieldref_pair(
+                    view,
+                    s_idx,
+                    r_idx,
+                    has_contains,
+                    has_startswith,
+                    has_endswith,
+                )
+            })
+        });
     }
 
-    let compare_pair = |s_idx: usize, r_idx: usize| -> bool {
-        // The referenced value is DATA, not a pattern — wildcards in event
-        // values must compare literally, so plain string ops are correct.
-        let subject_lower = view.folded_at(s_idx);
-        let referenced_lower = view.folded_at(r_idx);
-        if has_contains {
-            subject_lower.contains(referenced_lower)
-        } else if has_startswith {
-            subject_lower.starts_with(referenced_lower)
-        } else if has_endswith {
-            subject_lower.ends_with(referenced_lower)
-        } else {
-            subject_lower == referenced_lower
+    // Multi-value referenced fields: collect into one flat index buffer (reusing
+    // one stack buffer for lookups) instead of per-group Vec<Vec<usize>>.
+    let mut ref_stack = [0usize; 8];
+    let mut ref_heap = Vec::new();
+    let mut flat_refs: Vec<usize> = Vec::new();
+    let mut group_ranges: Vec<(usize, usize)> = Vec::with_capacity(condition.values.len());
+    for value in &condition.values {
+        let name_lower = fold_key(&value.as_str_lossy());
+        let ref_bit = crate::field_mask::field_bit(&name_lower);
+        let r_indices =
+            view.collect_slot_indices(ref_bit, &name_lower, &mut ref_stack, &mut ref_heap);
+        let start = flat_refs.len();
+        flat_refs.extend_from_slice(r_indices);
+        let end = flat_refs.len();
+        for &r_idx in r_indices {
+            view.ensure_folded(r_idx);
         }
-    };
+        group_ranges.push((start, end));
+    }
 
     subject_indices.iter().any(|&s_idx| {
         if require_all {
-            !referenced_groups.is_empty()
-                && referenced_groups
-                    .iter()
-                    .all(|r_indices| r_indices.iter().any(|&r_idx| compare_pair(s_idx, r_idx)))
+            group_ranges.iter().all(|&(start, end)| {
+                flat_refs[start..end].iter().any(|&r_idx| {
+                    compare_fieldref_pair(
+                        view,
+                        s_idx,
+                        r_idx,
+                        has_contains,
+                        has_startswith,
+                        has_endswith,
+                    )
+                })
+            })
         } else {
-            referenced_groups
-                .iter()
-                .any(|r_indices| r_indices.iter().any(|&r_idx| compare_pair(s_idx, r_idx)))
+            group_ranges.iter().any(|&(start, end)| {
+                flat_refs[start..end].iter().any(|&r_idx| {
+                    compare_fieldref_pair(
+                        view,
+                        s_idx,
+                        r_idx,
+                        has_contains,
+                        has_startswith,
+                        has_endswith,
+                    )
+                })
+            })
         }
     })
 }
@@ -410,149 +556,259 @@ fn handle_fieldref_on_view(condition: &FieldCondition, view: &mut EventView<'_, 
 // Value Transformation Pipeline
 // ─────────────────────────────────────────────────────────────────────────────
 
+enum TransformItem {
+    Null,
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+/// Encode `s` as UTF-16LE bytes (for `|wide|base64` / `|wide|base64offset`).
+fn encode_utf16_le_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len().saturating_mul(2));
+    let mut buf = [0u16; 2];
+    for ch in s.chars() {
+        for &mut unit in ch.encode_utf16(&mut buf) {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Widen a Sigma pattern string for standalone `|wide`, interleaving `\x00`
+/// while preserving `\*`, `\?`, `\\` escape sequences and `*`/`?` wildcards.
+fn wide_string_preserving_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().saturating_mul(2));
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(next @ ('*' | '?' | '\\')) = chars.peek().copied() {
+                    chars.next();
+                    out.push('\\');
+                    out.push(next);
+                    out.push('\x00');
+                } else {
+                    out.push('\\');
+                    out.push('\x00');
+                }
+            }
+            '*' => {
+                // `*` matches any sequence (including empty) across wide chars.
+                out.push('*');
+            }
+            '?' => {
+                // `?` matches a single wide char (`<char>\x00`).
+                out.push('?');
+                out.push('\x00');
+            }
+            _ => {
+                out.push(c);
+                out.push('\x00');
+            }
+        }
+    }
+    out
+}
+
+fn base64_offset_variants(bytes: &[u8]) -> Vec<TransformItem> {
+    if bytes.is_empty() {
+        return vec![TransformItem::Text(String::new())];
+    }
+    (0..3usize)
+        .filter_map(|offset| {
+            let mut padded = Vec::with_capacity(offset + bytes.len());
+            padded.resize(offset, b' ');
+            padded.extend_from_slice(bytes);
+            let encoded = base64_encode_bytes(&padded);
+
+            // Leading trim: chars containing padding bits.
+            let skip = (offset * 4).div_ceil(3);
+            // Trailing trim: chars whose bits depend on the bytes that follow.
+            let tail = match padded.len() % 3 {
+                1 => 3,
+                2 => 2,
+                _ => 0,
+            };
+
+            let end = encoded.len().saturating_sub(tail);
+            let trimmed = encoded.get(skip..end).unwrap_or("");
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(TransformItem::Text(trimmed.to_string()))
+            }
+        })
+        .collect()
+}
+
+fn windash_text_variants(s: &str) -> Vec<TransformItem> {
+    const DASH_VARIANTS: [char; 5] = ['-', '/', '\u{2013}', '\u{2014}', '\u{2015}'];
+    let has_dash = s.contains(DASH_VARIANTS);
+    let mut variants = vec![s.to_string()];
+    if has_dash {
+        for replacement in DASH_VARIANTS {
+            let variant = s.replace(DASH_VARIANTS, &replacement.to_string());
+            if !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
+    }
+    variants.into_iter().map(TransformItem::Text).collect()
+}
+
+fn windash_utf16le_variants(bytes: &[u8]) -> Vec<TransformItem> {
+    const DASH_UTF16LE: [[u8; 2]; 5] = [
+        [b'-', 0],
+        [b'/', 0],
+        [0x13, 0x20], // U+2013 en dash
+        [0x14, 0x20], // U+2014 em dash
+        [0x15, 0x20], // U+2015 horizontal bar
+    ];
+    let has_dash = bytes
+        .chunks_exact(2)
+        .any(|c| DASH_UTF16LE.iter().any(|d| d == c));
+    let mut variants = vec![bytes.to_owned()];
+    if has_dash {
+        for replacement in DASH_UTF16LE {
+            let mut replaced = bytes.to_owned();
+            for chunk in replaced.chunks_exact_mut(2) {
+                if DASH_UTF16LE.iter().any(|d| d == chunk) {
+                    chunk.copy_from_slice(&replacement);
+                }
+            }
+            if !variants.contains(&replaced) {
+                variants.push(replaced);
+            }
+        }
+    }
+    variants.into_iter().map(TransformItem::Bytes).collect()
+}
+
+fn apply_base64_item(item: TransformItem) -> TransformItem {
+    match item {
+        TransformItem::Null => TransformItem::Null,
+        TransformItem::Text(s) => {
+            if s.is_empty() {
+                TransformItem::Text(s)
+            } else {
+                TransformItem::Text(base64_encode_bytes(s.as_bytes()))
+            }
+        }
+        TransformItem::Bytes(b) => {
+            if b.is_empty() {
+                TransformItem::Text(String::new())
+            } else {
+                TransformItem::Text(base64_encode_bytes(&b))
+            }
+        }
+    }
+}
+
+fn apply_wide_item(item: TransformItem, followed_by_base64: bool) -> TransformItem {
+    match item {
+        TransformItem::Null => TransformItem::Null,
+        TransformItem::Text(s) => {
+            if s.is_empty() {
+                TransformItem::Text(s)
+            } else if followed_by_base64 {
+                TransformItem::Bytes(encode_utf16_le_bytes(&s))
+            } else {
+                TransformItem::Text(wide_string_preserving_escapes(&s))
+            }
+        }
+        TransformItem::Bytes(b) => {
+            if b.is_empty() {
+                TransformItem::Bytes(b)
+            } else {
+                TransformItem::Bytes(b.into_iter().flat_map(|byte| [byte, 0]).collect())
+            }
+        }
+    }
+}
+
 /// Apply transform modifiers to values BEFORE matching. These modify the values
 /// we're searching for, not the event data itself.
 ///
-/// Transform order matters (Sigma spec): base64offset → base64 → wide → windash
+/// Transform order matters (Sigma spec): `base64offset` → `base64` → `wide` → `windash`.
 pub(crate) fn apply_transforms<'a>(
     values: &'a [SigmaValue],
     modifiers: &[ValueModifier],
 ) -> Cow<'a, [SigmaValue]> {
-    if !modifiers.iter().any(ValueModifier::is_transform) {
+    if modifiers
+        .iter()
+        .any(|m| matches!(m, ValueModifier::Regex | ValueModifier::FieldRef))
+        || !modifiers.iter().any(ValueModifier::is_transform)
+    {
         return Cow::Borrowed(values);
     }
 
-    let mut result: Vec<SigmaValue> = values.to_vec();
+    let mut items: Vec<TransformItem> = values
+        .iter()
+        .map(|v| match v {
+            SigmaValue::Null => TransformItem::Null,
+            _ => TransformItem::Text(v.as_str_lossy()),
+        })
+        .collect();
 
-    // Each transform modifier expands the value set:
-    // - base64: adds base64-encoded variant
-    // - base64offset: adds all 3 offset variants
-    // - wide: adds UTF-16LE variant
-    // - windash: adds dash-variant alternatives
-
-    for modifier in modifiers {
+    for (mod_idx, modifier) in modifiers.iter().enumerate() {
         match modifier {
             ValueModifier::Base64 => {
-                // Base64 REPLACES the original value with its base64-encoded form.
-                result = result
-                    .into_iter()
-                    .flat_map(|v| {
-                        let s = v.as_str_lossy();
-                        if s.is_empty() {
-                            vec![v]
-                        } else {
-                            vec![SigmaValue::String(base64_encode(&s))]
-                        }
-                    })
-                    .collect();
+                items = items.into_iter().map(apply_base64_item).collect();
             }
-
             ValueModifier::Base64Offset => {
-                // Base64Offset REPLACES the original with the 3 offset variants.
-                // Each variant is the base64 encoding of the value at byte
-                // offset 0/1/2 within the stream, with unstable characters
-                // trimmed from BOTH ends:
-                //   - leading chars that mix bits from the unknown preceding
-                //     bytes (simulated by space padding) are stripped;
-                //   - trailing chars that mix bits from the unknown following
-                //     bytes — plus `=` padding — are stripped when the padded
-                //     length is not a multiple of 3.
-                result = result
+                items = items
                     .into_iter()
-                    .flat_map(|v| {
-                        let s = v.as_str_lossy();
-                        if s.is_empty() {
-                            return vec![v];
-                        }
-
-                        (0..3usize)
-                            .map(|offset| {
-                                let padded = " ".repeat(offset) + &s;
-                                let encoded = base64_encode(&padded);
-
-                                // Leading trim: chars containing padding bits.
-                                let skip = (offset * 4).div_ceil(3);
-                                // Trailing trim: chars whose bits depend on the
-                                // bytes that follow the value in real data.
-                                //   len % 3 == 0 → last group complete, keep all
-                                //   len % 3 == 1 → strip partial char + "==" (3)
-                                //   len % 3 == 2 → strip partial char + "=" (2)
-                                let tail = match padded.len() % 3 {
-                                    1 => 3,
-                                    2 => 2,
-                                    _ => 0,
-                                };
-
-                                let end = encoded.len().saturating_sub(tail);
-                                let trimmed = encoded.get(skip..end).unwrap_or("").to_string();
-                                SigmaValue::String(trimmed)
-                            })
-                            .filter(|v| !v.as_str_lossy().is_empty())
-                            .collect::<Vec<_>>()
-                    })
-                    .collect();
-            }
-
-            ValueModifier::Wide => {
-                // Wide REPLACES the original with UTF-16LE null-byte interleaving.
-                result = result
-                    .into_iter()
-                    .flat_map(|v| {
-                        let s = v.as_str_lossy();
-                        if s.is_empty() {
-                            vec![v]
-                        } else {
-                            // flat_map avoids per-char String allocation from format!
-                            let wide: String = s.chars().flat_map(|c| [c, '\x00']).collect();
-                            vec![SigmaValue::String(wide)]
-                        }
-                    })
-                    .collect();
-            }
-
-            ValueModifier::Windash => {
-                // Windash: expand each value into variants for every dash
-                // character Windows accepts as a parameter prefix. Catches
-                // command obfuscation like `cmd /c` vs `cmd -c` vs `cmd –c`.
-                //
-                // Per the Sigma spec the variant set is: `-`, `/`,
-                // `–` (en dash U+2013), `—` (em dash U+2014), and
-                // `―` (horizontal bar U+2015). All dash occurrences in the
-                // value are replaced uniformly per variant.
-                const DASH_VARIANTS: [char; 5] = ['-', '/', '\u{2013}', '\u{2014}', '\u{2015}'];
-                result = result
-                    .into_iter()
-                    .flat_map(|v| {
-                        let s = v.as_str_lossy();
-                        let mut variants = vec![v];
-                        if s.contains(DASH_VARIANTS) {
-                            for replacement in DASH_VARIANTS {
-                                let variant = s.replace(DASH_VARIANTS, &replacement.to_string());
-                                if variant != s
-                                    && !variants
-                                        .iter()
-                                        .any(|existing| existing.as_str_lossy() == variant)
-                                {
-                                    variants.push(SigmaValue::String(variant));
-                                }
+                    .flat_map(|item| match item {
+                        TransformItem::Null => vec![TransformItem::Null],
+                        TransformItem::Text(s) => {
+                            if s.is_empty() {
+                                vec![TransformItem::Text(s)]
+                            } else {
+                                base64_offset_variants(s.as_bytes())
                             }
                         }
-                        variants
+                        TransformItem::Bytes(b) => base64_offset_variants(&b),
                     })
                     .collect();
             }
-
-            _ => {} // Non-transform modifiers handled in value_matches()
+            ValueModifier::Wide => {
+                let followed_by_base64 = modifiers[mod_idx + 1..]
+                    .iter()
+                    .any(|m| matches!(m, ValueModifier::Base64 | ValueModifier::Base64Offset));
+                items = items
+                    .into_iter()
+                    .map(|item| apply_wide_item(item, followed_by_base64))
+                    .collect();
+            }
+            ValueModifier::Windash => {
+                items = items
+                    .into_iter()
+                    .flat_map(|item| match item {
+                        TransformItem::Null => vec![TransformItem::Null],
+                        TransformItem::Text(s) => windash_text_variants(&s),
+                        TransformItem::Bytes(b) => windash_utf16le_variants(&b),
+                    })
+                    .collect();
+            }
+            _ => {}
         }
     }
+
+    let result = items
+        .into_iter()
+        .map(|item| match item {
+            TransformItem::Null => SigmaValue::Null,
+            TransformItem::Text(s) => SigmaValue::String(s),
+            TransformItem::Bytes(b) => SigmaValue::String(String::from_utf8_lossy(&b).into_owned()),
+        })
+        .collect();
 
     Cow::Owned(result)
 }
 
-/// Inline base64 encoding (avoid external dependency for this simple operation)
-fn base64_encode(input: &str) -> String {
+/// Inline base64 encoding over raw bytes (avoids external dependency).
+fn base64_encode_bytes(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bytes = input.as_bytes();
     let mut result = String::with_capacity(bytes.len().div_ceil(3) * 4);
 
     for chunk in bytes.chunks(3) {
@@ -678,6 +934,30 @@ fn value_matches(
         | MatchMode::StartsWith
         | MatchMode::EndsWith
         | MatchMode::WildcardOrExact => {}
+    }
+
+    // Base64 / Base64Offset are strictly case-sensitive: compare against `field.raw`
+    // and bypass lowercased Bloom masks / folded caches.
+    if modifiers
+        .iter()
+        .any(|m| matches!(m, ValueModifier::Base64 | ValueModifier::Base64Offset))
+    {
+        let sigma_raw: Cow<'_, str> = match sigma_value.as_str() {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(sigma_value.as_str_lossy()),
+        };
+        return match match_mode {
+            MatchMode::Contains => wildcard_contains(&sigma_raw, field.raw, None),
+            MatchMode::StartsWith => wildcard_startswith(&sigma_raw, field.raw, None),
+            MatchMode::EndsWith => wildcard_endswith(&sigma_raw, field.raw, None),
+            _ => {
+                if sigma_value.has_wildcards() || sigma_raw.contains('\\') {
+                    wildcard_match(&sigma_raw, field.raw, None)
+                } else {
+                    sigma_raw == field.raw
+                }
+            }
+        };
     }
 
     // Case-insensitive fields for string matching (Sigma default behavior)
@@ -1049,6 +1329,21 @@ pub(crate) fn has_regex_flag_modifiers(modifiers: &[ValueModifier]) -> bool {
         .any(|m| matches!(m, ValueModifier::RegexM | ValueModifier::RegexS))
 }
 
+fn has_leading_i_flag(pattern: &str) -> bool {
+    let Some(rest) = pattern.strip_prefix("(?") else {
+        return false;
+    };
+    let Some(close) = rest.find(')') else {
+        return false;
+    };
+    let flags_part = &rest[..close];
+    !flags_part.is_empty()
+        && flags_part
+            .bytes()
+            .all(|b| matches!(b, b'i' | b'm' | b's' | b'U' | b'x' | b'R' | b'-'))
+        && flags_part.contains('i')
+}
+
 /// Build the final regex pattern string for a `|re` condition, applying the
 /// engine's case-insensitive default plus any `|m`/`|s` flag sub-modifiers.
 /// Used by BOTH load-time compilation and match-time cache lookup so the
@@ -1061,9 +1356,10 @@ pub(crate) fn regex_pattern_with_flags(pattern: &str, modifiers: &[ValueModifier
     if modifiers.contains(&ValueModifier::RegexS) {
         flags.push('s');
     }
-    // Back-compat: with no extra flags, a pattern carrying its own inline
-    // flags is left untouched (pre-existing behavior).
-    if flags == "i" && pattern.starts_with("(?") {
+    // Preserve explicit leading inline flag directives that set/clear `i`
+    // (e.g. `(?i)...`, `(?-i)...`, `(?ims)...`) when no extra `|m`/`|s` flags
+    // are added, without skipping non-capturing/named groups like `(?:...)` or `(?P<x>...)`.
+    if flags == "i" && has_leading_i_flag(pattern) {
         return pattern.to_string();
     }
     format!("(?{flags}){pattern}")
@@ -1195,130 +1491,8 @@ pub(crate) fn match_identifier_with_cache_on_view<S2: BuildHasher>(
         group
             .conditions
             .iter()
-            .all(|cond| match_field_condition_with_cache_on_view(cond, view, regex_cache))
+            .all(|cond| match_field_condition_impl(cond, view, Some(regex_cache)))
     })
-}
-
-/// Like [`match_field_condition`] but uses a pre-compiled regex cache for `|re`
-/// conditions instead of compiling the pattern on each invocation.
-#[allow(dead_code)]
-fn match_field_condition_with_cache<S1: BuildHasher, S2: BuildHasher>(
-    condition: &FieldCondition,
-    event: &HashMap<String, String, S1>,
-    regex_cache: &HashMap<String, Regex, S2>,
-) -> bool {
-    let mut view = EventView::from_map(event);
-    match_field_condition_with_cache_on_view(condition, &mut view, regex_cache)
-}
-
-fn match_field_condition_with_cache_on_view<S2: BuildHasher>(
-    condition: &FieldCondition,
-    view: &mut EventView<'_, '_>,
-    regex_cache: &HashMap<String, Regex, S2>,
-) -> bool {
-    let field_folded = condition_field_folded(condition);
-    // `exists` and `fieldref` never involve regex.
-    if condition.modifiers.contains(&ValueModifier::Exists) {
-        return handle_exists_on_view(condition, &field_folded, view);
-    }
-    if condition.modifiers.contains(&ValueModifier::FieldRef) {
-        return handle_fieldref_on_view(condition, view);
-    }
-
-    let (values_slice, use_precomputed_folds): (Cow<'_, [SigmaValue]>, bool) =
-        if condition.has_transforms {
-            let transformed = apply_transforms(&condition.values, &condition.modifiers);
-            (transformed, false)
-        } else {
-            (Cow::Borrowed(&condition.values), true)
-        };
-    let require_all = condition.modifiers.contains(&ValueModifier::All);
-    let has_regex = condition.modifiers.contains(&ValueModifier::Regex);
-    let needs_chars = !has_regex && condition_needs_char_cache(condition, &values_slice);
-
-    let mut stack_indices = [0usize; 8];
-    let mut heap_indices = Vec::new();
-    let indices = resolve_condition_indices(condition, view, &mut stack_indices, &mut heap_indices);
-    if indices.is_empty() {
-        return false;
-    }
-
-    for &idx in indices {
-        // Regex paths compare the raw field; still fold when non-regex matching
-        // shares this view (chars/fold only when needed).
-        if has_regex {
-            // No fold/chars needed for |re; match against the raw string.
-        } else {
-            prepare_view_value(view, idx, needs_chars);
-        }
-        let field_value = view.raw_at(idx);
-
-        let matched = if has_regex {
-            let check = |(v_idx, val): (usize, &SigmaValue)| -> bool {
-                if use_precomputed_folds {
-                    if let Some(re) = condition
-                        .values_match_cache
-                        .get(v_idx)
-                        .and_then(|c| c.regex.as_ref())
-                    {
-                        return re.is_match(field_value);
-                    }
-                }
-                let pattern = val.as_str_lossy();
-                let cached = if has_regex_flag_modifiers(&condition.modifiers) {
-                    regex_cache.get(&regex_pattern_with_flags(&pattern, &condition.modifiers))
-                } else {
-                    regex_cache.get(&pattern)
-                };
-                match cached {
-                    Some(re) => re.is_match(field_value),
-                    None => regex_matches(&pattern, field_value, &condition.modifiers),
-                }
-            };
-            if require_all {
-                values_slice.iter().enumerate().all(check)
-            } else {
-                values_slice.iter().enumerate().any(check)
-            }
-        } else {
-            let field = view.match_inputs(idx, needs_chars);
-            let match_mode = compute_match_mode(&condition.modifiers);
-            let check = |(v_idx, val): (usize, &SigmaValue)| -> bool {
-                let (sigma_folded, match_cache) = if use_precomputed_folds {
-                    (
-                        condition
-                            .values_folded
-                            .get(v_idx)
-                            .and_then(|v| v.as_deref()),
-                        condition
-                            .values_match_cache
-                            .get(v_idx)
-                            .filter(|c| c.is_populated()),
-                    )
-                } else {
-                    (None, None)
-                };
-                value_matches(
-                    val,
-                    sigma_folded,
-                    match_cache,
-                    field,
-                    match_mode,
-                    &condition.modifiers,
-                )
-            };
-            if require_all {
-                values_slice.iter().enumerate().all(check)
-            } else {
-                values_slice.iter().enumerate().any(check)
-            }
-        };
-        if matched {
-            return true;
-        }
-    }
-
-    false
 }
 
 fn condition_field_folded(condition: &FieldCondition) -> Cow<'_, str> {

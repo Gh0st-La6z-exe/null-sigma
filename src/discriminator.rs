@@ -643,11 +643,114 @@ fn compute_cond_value_bloom(
     idx: usize,
     val: &crate::types::SigmaValue,
 ) -> Bloom256 {
-    if cond.modifiers.iter().any(ValueModifier::is_transform) {
+    if cond.has_transforms
+        || !cond
+            .values_match_cache
+            .get(idx)
+            .is_some_and(crate::types::ValueMatchCache::is_populated)
+    {
         let s = val.as_str_lossy().to_lowercase();
         crate::matcher::build_value_match_cache(&s).bloom_mask
     } else {
         get_cond_value_bloom(cond, idx)
+    }
+}
+
+struct ConditionBloomSummary {
+    mandatory: Bloom256,
+    any_blooms: Option<Vec<Bloom256>>,
+    is_all: bool,
+    single_value: bool,
+}
+
+fn compute_condition_bloom_summary(cond: &crate::types::FieldCondition) -> ConditionBloomSummary {
+    let is_all = cond.require_all || cond.modifiers.contains(&ValueModifier::All);
+    let has_expanding_transform = cond
+        .modifiers
+        .iter()
+        .any(|m| matches!(m, ValueModifier::Windash | ValueModifier::Base64Offset));
+
+    if is_all && cond.has_transforms && has_expanding_transform {
+        // Expanding transforms under `|all` OR variants within each original item
+        // and AND across original items: intersect per-item variants, then union.
+        let mut mandatory = Bloom256::ZERO;
+        for orig_val in &cond.values {
+            let variants =
+                crate::matcher::apply_transforms(std::slice::from_ref(orig_val), &cond.modifiers);
+            let mut item_intersect: Option<Bloom256> = None;
+            for (v_idx, val) in variants.iter().enumerate() {
+                let b = compute_cond_value_bloom(cond, v_idx, val);
+                if b.is_empty() {
+                    item_intersect = Some(Bloom256::ZERO);
+                    break;
+                }
+                item_intersect = Some(match item_intersect {
+                    None => b,
+                    Some(prev) => prev.intersect(&b),
+                });
+            }
+            if let Some(ib) = item_intersect {
+                if !ib.is_empty() {
+                    mandatory = mandatory.union(&ib);
+                }
+            }
+        }
+        return ConditionBloomSummary {
+            mandatory,
+            any_blooms: None,
+            is_all: true,
+            single_value: false,
+        };
+    }
+
+    let transformed_values = if cond.has_transforms {
+        crate::matcher::apply_transforms(&cond.values, &cond.modifiers)
+    } else {
+        std::borrow::Cow::Borrowed(&cond.values[..])
+    };
+
+    if is_all {
+        let mut mandatory = Bloom256::ZERO;
+        for (v_idx, val) in transformed_values.iter().enumerate() {
+            let b = compute_cond_value_bloom(cond, v_idx, val);
+            if !b.is_empty() {
+                mandatory = mandatory.union(&b);
+            }
+        }
+        ConditionBloomSummary {
+            mandatory,
+            any_blooms: None,
+            is_all: true,
+            single_value: false,
+        }
+    } else {
+        let single_value = transformed_values.len() == 1;
+        let mut intersect: Option<Bloom256> = None;
+        let mut all_have_blooms = !transformed_values.is_empty();
+        let mut blooms = Vec::with_capacity(transformed_values.len());
+        for (v_idx, val) in transformed_values.iter().enumerate() {
+            let b = compute_cond_value_bloom(cond, v_idx, val);
+            if b.is_empty() {
+                all_have_blooms = false;
+            } else {
+                blooms.push(b);
+            }
+            intersect = Some(match intersect {
+                None => b,
+                Some(prev) => prev.intersect(&b),
+            });
+        }
+        let any_blooms = if !single_value && all_have_blooms && blooms.len() <= 256 {
+            Some(blooms)
+        } else {
+            None
+        };
+        ConditionBloomSummary {
+            mandatory: intersect.unwrap_or(Bloom256::ZERO),
+            any_blooms,
+            is_all: false,
+            single_value,
+        }
     }
 }
 
@@ -739,7 +842,7 @@ pub(crate) fn compute_ident_bloom(ident: &SearchIdentifier, field_folded: &str) 
                 continue;
             }
 
-            // Exists, FieldRef, Wide, CIDR, and numeric modifiers do not constrain ASCII literal substrings
+            // Exists, FieldRef, Wide, CIDR, numeric, and absent-null modifiers do not constrain ASCII literal substrings
             if cond.modifiers.contains(&ValueModifier::Exists)
                 || cond.modifiers.contains(&ValueModifier::FieldRef)
                 || cond.modifiers.contains(&ValueModifier::Wide)
@@ -748,6 +851,7 @@ pub(crate) fn compute_ident_bloom(ident: &SearchIdentifier, field_folded: &str) 
                 || cond.modifiers.contains(&ValueModifier::Gte)
                 || cond.modifiers.contains(&ValueModifier::Lt)
                 || cond.modifiers.contains(&ValueModifier::Lte)
+                || crate::matcher::allows_null_on_absent(cond)
             {
                 continue;
             }
@@ -785,44 +889,10 @@ pub(crate) fn compute_ident_bloom(ident: &SearchIdentifier, field_folded: &str) 
                 continue;
             }
 
-            let transformed_values = if cond.modifiers.iter().any(ValueModifier::is_transform) {
-                crate::matcher::apply_transforms(&cond.values, &cond.modifiers)
-            } else {
-                std::borrow::Cow::Borrowed(&cond.values[..])
-            };
-
-            let is_all = cond.modifiers.contains(&ValueModifier::All);
-            if is_all {
-                let mut c_bloom = Bloom256::ZERO;
-                for (v_idx, val) in transformed_values.iter().enumerate() {
-                    let b = compute_cond_value_bloom(cond, v_idx, val);
-                    if !b.is_empty() {
-                        c_bloom = c_bloom.union(&b);
-                    }
-                }
-                if !c_bloom.is_empty() {
-                    group_has_field = true;
-                    g_bloom = g_bloom.union(&c_bloom);
-                }
-            } else {
-                let mut c_bloom: Option<Bloom256> = None;
-                for (v_idx, val) in transformed_values.iter().enumerate() {
-                    let b = compute_cond_value_bloom(cond, v_idx, val);
-                    if b.is_empty() {
-                        c_bloom = Some(Bloom256::ZERO);
-                        break;
-                    }
-                    c_bloom = Some(match c_bloom {
-                        None => b,
-                        Some(prev) => prev.intersect(&b),
-                    });
-                }
-                if let Some(b) = c_bloom {
-                    if !b.is_empty() {
-                        group_has_field = true;
-                        g_bloom = g_bloom.union(&b);
-                    }
-                }
+            let summary = compute_condition_bloom_summary(cond);
+            if !summary.mandatory.is_empty() {
+                group_has_field = true;
+                g_bloom = g_bloom.union(&summary.mandatory);
             }
         }
 
@@ -1092,7 +1162,9 @@ where
 
 #[allow(clippy::too_many_lines)]
 fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<SingleCheck> {
-    if cond.modifiers.contains(&ValueModifier::Exists) {
+    if cond.modifiers.contains(&ValueModifier::Exists)
+        || crate::matcher::allows_null_on_absent(cond)
+    {
         return None;
     }
 
@@ -1175,55 +1247,25 @@ fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<Single
         && !cond.modifiers.contains(&ValueModifier::Lt)
         && !cond.modifiers.contains(&ValueModifier::Lte)
     {
-        let transformed_values = if cond.modifiers.iter().any(ValueModifier::is_transform) {
-            crate::matcher::apply_transforms(&cond.values, &cond.modifiers)
-        } else {
-            std::borrow::Cow::Borrowed(&cond.values[..])
-        };
-
-        let is_all = cond.modifiers.contains(&ValueModifier::All);
-        if is_all {
-            let mut c_bloom = Bloom256::ZERO;
-            for (v_idx, val) in transformed_values.iter().enumerate() {
-                let b = compute_cond_value_bloom(cond, v_idx, val);
-                if !b.is_empty() {
-                    c_bloom = c_bloom.union(&b);
-                }
-            }
-            if !c_bloom.is_empty() {
+        let summary = compute_condition_bloom_summary(cond);
+        if summary.is_all || summary.single_value {
+            if !summary.mandatory.is_empty() {
                 return Some(SingleCheck::FieldBloom {
                     slot,
-                    bloom: c_bloom,
+                    bloom: summary.mandatory,
                 });
             }
-        } else if transformed_values.len() == 1 {
-            let b = compute_cond_value_bloom(cond, 0, &transformed_values[0]);
-            if !b.is_empty() {
-                return Some(SingleCheck::FieldBloom { slot, bloom: b });
-            }
-        } else if !transformed_values.is_empty() {
-            let mut intersect: Option<Bloom256> = None;
-            let mut all_have_blooms = true;
-            let mut blooms = Vec::with_capacity(transformed_values.len());
-            for (v_idx, val) in transformed_values.iter().enumerate() {
-                let b = compute_cond_value_bloom(cond, v_idx, val);
-                if b.is_empty() {
-                    all_have_blooms = false;
-                } else {
-                    blooms.push(b);
-                }
-                intersect = Some(match intersect {
-                    None => b,
-                    Some(prev) => prev.intersect(&b),
+        } else {
+            if summary.mandatory.count_ones() >= 3 {
+                return Some(SingleCheck::FieldBloom {
+                    slot,
+                    bloom: summary.mandatory,
                 });
             }
-            if let Some(ib) = intersect {
-                if ib.count_ones() >= 3 {
-                    return Some(SingleCheck::FieldBloom { slot, bloom: ib });
+            if let Some(blooms) = summary.any_blooms {
+                if !blooms.is_empty() {
+                    return Some(SingleCheck::FieldBloomAny { slot, blooms });
                 }
-            }
-            if all_have_blooms && blooms.len() <= 256 {
-                return Some(SingleCheck::FieldBloomAny { slot, blooms });
             }
         }
     }

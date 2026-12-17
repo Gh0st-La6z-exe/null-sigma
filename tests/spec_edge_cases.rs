@@ -167,18 +167,21 @@ detection:
         engine.load_rule(r).unwrap();
     }
 
-    // Null matches empty string `""`, NOT missing field or `"alice"`
+    // Null matches empty string `""` and absent field, NOT `"alice"`
     let mut ev_null = HashMap::new();
     ev_null.insert("product".into(), "windows".into());
+    assert_parity_matches(&engine, &ev_null, &["spec-null-val"]);
+
     ev_null.insert("TargetUser".into(), "".into());
     assert_parity_matches(&engine, &ev_null, &["spec-null-val"]);
 
     ev_null.insert("TargetUser".into(), "alice".into());
     assert_parity_matches(&engine, &ev_null, &[]);
 
-    // Exists + exact match
+    // Exists + exact match (populate non-null TargetUser to isolate exists)
     let mut ev_exists = HashMap::new();
     ev_exists.insert("product".into(), "windows".into());
+    ev_exists.insert("TargetUser".into(), "alice".into());
     ev_exists.insert("Image".into(), r"C:\Windows\cmd.exe".into());
     assert_parity_matches(&engine, &ev_exists, &[]);
 
@@ -189,6 +192,7 @@ detection:
     let mut ev_alias = HashMap::new();
     ev_alias.insert("category".into(), "process_creation".into());
     ev_alias.insert("product".into(), "windows".into());
+    ev_alias.insert("TargetUser".into(), "alice".into());
     ev_alias.insert(
         "image".into(),
         r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
