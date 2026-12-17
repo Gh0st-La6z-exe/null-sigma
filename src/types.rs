@@ -14,7 +14,7 @@
 // =============================================================================
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -204,7 +204,7 @@ pub struct Detection {
     /// Keys are identifier names (e.g., "selection", "filter").
     /// Values are lists of field matchers (OR within a list item, AND across fields).
     #[serde(flatten)]
-    pub identifiers: HashMap<String, serde_norway::Value>,
+    pub identifiers: BTreeMap<String, serde_norway::Value>,
 }
 
 /// Condition can be a single string or a list of strings (multiple conditions).
@@ -403,26 +403,59 @@ impl SigmaValue {
         }
     }
 
+    /// Parse a scalar `serde_norway::Value` into a `SigmaValue`, returning `None`
+    /// for non-scalar YAML values (`Sequence`, `Mapping`, `Tagged`).
+    fn scalar_from_yaml(value: &serde_norway::Value) -> Option<Self> {
+        match value {
+            serde_norway::Value::String(s) => Some(SigmaValue::String(s.clone())),
+            serde_norway::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Some(SigmaValue::Integer(i))
+                } else if let Some(u) = n.as_u64() {
+                    // Preserve exact digits for unsigned integers > i64::MAX
+                    // instead of silently losing precision through f64.
+                    Some(SigmaValue::String(u.to_string()))
+                } else if let Some(f) = n.as_f64() {
+                    Some(SigmaValue::Float(f))
+                } else {
+                    Some(SigmaValue::String(n.to_string()))
+                }
+            }
+            serde_norway::Value::Bool(b) => Some(SigmaValue::Boolean(*b)),
+            serde_norway::Value::Null => Some(SigmaValue::Null),
+            serde_norway::Value::Sequence(_)
+            | serde_norway::Value::Mapping(_)
+            | serde_norway::Value::Tagged(_) => None,
+        }
+    }
+
     /// Parse a `serde_norway::Value` into a `SigmaValue`.
     #[must_use]
     pub fn from_yaml(value: &serde_norway::Value) -> Self {
-        match value {
-            serde_norway::Value::String(s) => SigmaValue::String(s.clone()),
-            serde_norway::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    SigmaValue::Integer(i)
-                } else if let Some(f) = n.as_f64() {
-                    SigmaValue::Float(f)
-                } else {
-                    SigmaValue::String(n.to_string())
-                }
-            }
-            serde_norway::Value::Bool(b) => SigmaValue::Boolean(*b),
-            serde_norway::Value::Null => SigmaValue::Null,
-            // Sequences and mappings shouldn't appear as leaf values,
-            // but handle gracefully
-            _ => SigmaValue::String(format!("{value:?}")),
-        }
+        Self::scalar_from_yaml(value).unwrap_or_else(|| SigmaValue::String(format!("{value:?}")))
+    }
+
+    /// Parse a scalar `serde_norway::Value` into a `SigmaValue`, rejecting
+    /// non-scalar leaf values (`Sequence`, `Mapping`, `Tagged`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::parser::ParseError::ValidationError`] when `value` is
+    /// a non-scalar YAML node.
+    pub(crate) fn try_from_yaml(
+        value: &serde_norway::Value,
+    ) -> Result<Self, crate::parser::ParseError> {
+        Self::scalar_from_yaml(value).ok_or_else(|| {
+            let kind = match value {
+                serde_norway::Value::Sequence(_) => "sequence",
+                serde_norway::Value::Mapping(_) => "mapping",
+                serde_norway::Value::Tagged(_) => "tagged value",
+                _ => "non-scalar value",
+            };
+            crate::parser::ParseError::ValidationError(format!(
+                "Expected scalar detection value, got YAML {kind}"
+            ))
+        })
     }
 }
 
@@ -704,4 +737,97 @@ pub struct EvalResult<'a> {
 
     /// Total number of rules evaluated (for stats).
     pub rules_evaluated: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detection_identifiers_preserve_deterministic_btree_order() {
+        let yaml = r#"
+condition: sel_z or sel_a or sel_m
+sel_z:
+    Field: z
+sel_a:
+    Field: a
+sel_m:
+    Field: m
+"#;
+        let detection: Detection = serde_norway::from_str(yaml).unwrap();
+        let keys: Vec<&str> = detection.identifiers.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["sel_a", "sel_m", "sel_z"]);
+    }
+
+    #[test]
+    fn sigma_value_from_yaml_handles_u64_above_i64_max_without_float_loss() {
+        let val_u64_max: serde_norway::Value =
+            serde_norway::from_str(&u64::MAX.to_string()).unwrap();
+        assert_eq!(
+            SigmaValue::from_yaml(&val_u64_max),
+            SigmaValue::String(u64::MAX.to_string())
+        );
+
+        let just_over_i64_max = (i64::MAX as u64) + 1;
+        let val_over: serde_norway::Value =
+            serde_norway::from_str(&just_over_i64_max.to_string()).unwrap();
+        assert_eq!(
+            SigmaValue::from_yaml(&val_over),
+            SigmaValue::String(just_over_i64_max.to_string())
+        );
+
+        let val_i64_max: serde_norway::Value =
+            serde_norway::from_str(&i64::MAX.to_string()).unwrap();
+        assert_eq!(
+            SigmaValue::from_yaml(&val_i64_max),
+            SigmaValue::Integer(i64::MAX)
+        );
+
+        let val_i64_min: serde_norway::Value =
+            serde_norway::from_str(&i64::MIN.to_string()).unwrap();
+        assert_eq!(
+            SigmaValue::from_yaml(&val_i64_min),
+            SigmaValue::Integer(i64::MIN)
+        );
+    }
+
+    #[test]
+    fn sigma_value_try_from_yaml_rejects_non_scalar_leaves() {
+        let scalar_str: serde_norway::Value = serde_norway::from_str("'hello'").unwrap();
+        assert_eq!(
+            SigmaValue::try_from_yaml(&scalar_str).unwrap(),
+            SigmaValue::String("hello".to_string())
+        );
+
+        let scalar_num: serde_norway::Value =
+            serde_norway::from_str(&u64::MAX.to_string()).unwrap();
+        assert_eq!(
+            SigmaValue::try_from_yaml(&scalar_num).unwrap(),
+            SigmaValue::String(u64::MAX.to_string())
+        );
+
+        let scalar_bool: serde_norway::Value = serde_norway::from_str("true").unwrap();
+        assert_eq!(
+            SigmaValue::try_from_yaml(&scalar_bool).unwrap(),
+            SigmaValue::Boolean(true)
+        );
+
+        let scalar_null: serde_norway::Value = serde_norway::from_str("null").unwrap();
+        assert_eq!(
+            SigmaValue::try_from_yaml(&scalar_null).unwrap(),
+            SigmaValue::Null
+        );
+
+        let seq: serde_norway::Value = serde_norway::from_str("[1, 2]").unwrap();
+        assert!(matches!(
+            SigmaValue::try_from_yaml(&seq),
+            Err(crate::parser::ParseError::ValidationError(_))
+        ));
+
+        let map: serde_norway::Value = serde_norway::from_str("{k: v}").unwrap();
+        assert!(matches!(
+            SigmaValue::try_from_yaml(&map),
+            Err(crate::parser::ParseError::ValidationError(_))
+        ));
+    }
 }

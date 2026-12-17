@@ -23,7 +23,7 @@
 // =============================================================================
 
 use crate::types::SearchIdentifier;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // AST — The compiled condition tree
@@ -105,83 +105,58 @@ impl ConditionNode {
         }
     }
 
-    /// Evaluate against a dense `results` slice indexed by identifier position.
-    ///
-    /// `index` maps identifier name → position in `results`. Used by the engine
-    /// hot path to avoid per-rule `HashMap` allocation.
-    #[allow(dead_code)]
-    #[must_use]
-    pub(crate) fn evaluate_vec(&self, results: &[bool], index: &HashMap<String, usize>) -> bool {
-        match self {
-            ConditionNode::Identifier(name) => index
-                .get(name)
-                .and_then(|&i| results.get(i))
-                .copied()
-                .unwrap_or(false),
-
-            ConditionNode::And(left, right) => {
-                left.evaluate_vec(results, index) && right.evaluate_vec(results, index)
-            }
-
-            ConditionNode::Or(left, right) => {
-                left.evaluate_vec(results, index) || right.evaluate_vec(results, index)
-            }
-
-            ConditionNode::Not(inner) => !inner.evaluate_vec(results, index),
-
-            ConditionNode::OneOf { count, identifiers } => {
-                let matched = identifiers
-                    .iter()
-                    .filter(|name| {
-                        index
-                            .get(name.as_str())
-                            .and_then(|&i| results.get(i))
-                            .copied()
-                            .unwrap_or(false)
-                    })
-                    .count();
-
-                if *count == 0 {
-                    matched == identifiers.len() && !identifiers.is_empty()
-                } else {
-                    matched >= *count
-                }
-            }
-        }
-    }
-
     /// Resolve all identifier names in this condition AST to dense indices in `ident_index`.
     #[must_use]
     pub(crate) fn resolve_indices(
         &self,
         ident_index: &HashMap<String, usize>,
     ) -> Option<ResolvedConditionNode> {
+        self.resolve_indices_with(&|name| ident_index.get(name).copied())
+            .ok()
+    }
+
+    /// Resolve all identifier names in this condition AST to dense indices in
+    /// `ident_index`, returning an explicit [`CompileError::UnknownIdentifier`]
+    /// if any identifier name is absent.
+    pub(crate) fn resolve_indices_checked(
+        &self,
+        ident_index: &BTreeMap<&str, usize>,
+    ) -> Result<ResolvedConditionNode, CompileError> {
+        self.resolve_indices_with(&|name| ident_index.get(name).copied())
+    }
+
+    fn resolve_indices_with<F>(&self, lookup: &F) -> Result<ResolvedConditionNode, CompileError>
+    where
+        F: Fn(&str) -> Option<usize>,
+    {
         match self {
             ConditionNode::Identifier(name) => {
-                let idx = ident_index.get(name.as_str()).copied()?;
-                Some(ResolvedConditionNode::Identifier(idx))
+                let idx = lookup(name.as_str())
+                    .ok_or_else(|| CompileError::UnknownIdentifier { name: name.clone() })?;
+                Ok(ResolvedConditionNode::Identifier(idx))
             }
             ConditionNode::And(left, right) => {
-                let l = left.resolve_indices(ident_index)?;
-                let r = right.resolve_indices(ident_index)?;
-                Some(ResolvedConditionNode::And(Box::new(l), Box::new(r)))
+                let l = left.resolve_indices_with(lookup)?;
+                let r = right.resolve_indices_with(lookup)?;
+                Ok(ResolvedConditionNode::And(Box::new(l), Box::new(r)))
             }
             ConditionNode::Or(left, right) => {
-                let l = left.resolve_indices(ident_index)?;
-                let r = right.resolve_indices(ident_index)?;
-                Some(ResolvedConditionNode::Or(Box::new(l), Box::new(r)))
+                let l = left.resolve_indices_with(lookup)?;
+                let r = right.resolve_indices_with(lookup)?;
+                Ok(ResolvedConditionNode::Or(Box::new(l), Box::new(r)))
             }
             ConditionNode::Not(inner) => {
-                let i = inner.resolve_indices(ident_index)?;
-                Some(ResolvedConditionNode::Not(Box::new(i)))
+                let i = inner.resolve_indices_with(lookup)?;
+                Ok(ResolvedConditionNode::Not(Box::new(i)))
             }
             ConditionNode::OneOf { count, identifiers } => {
                 let mut resolved = Vec::with_capacity(identifiers.len());
                 for name in identifiers {
-                    let idx = ident_index.get(name.as_str()).copied()?;
+                    let idx = lookup(name.as_str())
+                        .ok_or_else(|| CompileError::UnknownIdentifier { name: name.clone() })?;
                     resolved.push(idx);
                 }
-                Some(ResolvedConditionNode::OneOf {
+                Ok(ResolvedConditionNode::OneOf {
                     count: *count,
                     identifiers: resolved,
                 })
@@ -926,6 +901,15 @@ impl Parser {
             // Plain identifier: "selection", "filter"
             Token::Ident(name) => {
                 self.advance();
+                if name.contains('*') {
+                    return Err(CompileError::UnexpectedToken {
+                        expected: "identifier without '*' (wildcards are only valid inside 'of' quantifiers)".to_string(),
+                        got: format!("Ident({name:?})"),
+                    });
+                }
+                if !self.known_identifiers.iter().any(|id| id == &name) {
+                    return Err(CompileError::UnknownIdentifier { name });
+                }
                 Ok(ConditionNode::Identifier(name))
             }
 
@@ -943,13 +927,18 @@ impl Parser {
             // "all of them" / "1 of them" — matches ALL identifiers
             Token::Them => {
                 self.advance();
+                if self.known_identifiers.is_empty() {
+                    return Err(CompileError::EmptyQuantifierPattern {
+                        pattern: "them".to_string(),
+                    });
+                }
                 Ok(self.known_identifiers.clone())
             }
 
-            // "1 of selection*" — wildcard pattern
+            // "1 of selection*" — wildcard pattern (or exact identifier)
             Token::Ident(pattern) => {
                 self.advance();
-                Ok(self.resolve_wildcard(&pattern))
+                self.resolve_wildcard(&pattern)
             }
 
             // "1 of (sel1, sel2)" — explicit list
@@ -964,21 +953,13 @@ impl Parser {
                         });
                     };
                     self.advance();
-                    // Resolve wildcards in list items too
-                    if name.contains('*') {
-                        for resolved in self.resolve_wildcard(&name) {
-                            if names.iter().any(|existing| existing == &resolved) {
-                                return Err(CompileError::DuplicateQuantifierIdentifier {
-                                    name: resolved,
-                                });
-                            }
-                            names.push(resolved);
+                    for resolved in self.resolve_wildcard(&name)? {
+                        if names.iter().any(|existing| existing == &resolved) {
+                            return Err(CompileError::DuplicateQuantifierIdentifier {
+                                name: resolved,
+                            });
                         }
-                    } else {
-                        if names.iter().any(|existing| existing == &name) {
-                            return Err(CompileError::DuplicateQuantifierIdentifier { name });
-                        }
-                        names.push(name);
+                        names.push(resolved);
                     }
 
                     match self.peek().clone() {
@@ -1007,20 +988,65 @@ impl Parser {
         }
     }
 
-    /// Resolve a wildcard pattern against known identifiers.
-    /// "selection*" matches "`selection_process`", "`selection_cmdline`", etc.
-    fn resolve_wildcard(&self, pattern: &str) -> Vec<String> {
+    /// Resolve a quantifier target or `*`-glob pattern against known identifiers.
+    fn resolve_wildcard(&self, pattern: &str) -> Result<Vec<String>, CompileError> {
         if !pattern.contains('*') {
-            return vec![pattern.to_string()];
+            return if self.known_identifiers.iter().any(|id| id == pattern) {
+                Ok(vec![pattern.to_string()])
+            } else {
+                Err(CompileError::UnknownIdentifier {
+                    name: pattern.to_string(),
+                })
+            };
         }
 
-        let prefix = pattern.trim_end_matches('*');
-        self.known_identifiers
+        let matched: Vec<String> = self
+            .known_identifiers
             .iter()
-            .filter(|name| name.starts_with(prefix))
+            .filter(|name| glob_matches(pattern, name))
             .cloned()
-            .collect()
+            .collect();
+        if matched.is_empty() {
+            return Err(CompileError::EmptyQuantifierPattern {
+                pattern: pattern.to_string(),
+            });
+        }
+        Ok(matched)
     }
+}
+
+/// Non-backtracking two-pointer glob matcher supporting arbitrary `*` wildcards.
+///
+/// Operates on UTF-8 bytes: `*` (`0x2A`) is ASCII and can never collide with
+/// multi-byte UTF-8 lead or continuation bytes.
+fn glob_matches(pattern: &str, candidate: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = candidate.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut match_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1084,6 +1110,18 @@ pub enum CompileError {
         /// Maximum allowed count.
         max: usize,
     },
+    /// Condition referenced an identifier not defined in the detection block.
+    UnknownIdentifier {
+        /// The unknown identifier name.
+        name: String,
+    },
+    /// A quantifier pattern (e.g. `1 of *_missing` or `1 of them`) matched zero identifiers.
+    EmptyQuantifierPattern {
+        /// The quantifier pattern or `"them"` that resolved to zero identifiers.
+        pattern: String,
+    },
+    /// Pipe aggregation (`| count() > ...`) is not supported for stateless matching.
+    UnsupportedPipeAggregation,
 }
 
 impl std::fmt::Display for CompileError {
@@ -1132,6 +1170,21 @@ impl std::fmt::Display for CompileError {
                     "Condition quantifier limit exceeded: {count} > maximum {max}"
                 )
             }
+            CompileError::UnknownIdentifier { name } => {
+                write!(
+                    f,
+                    "Identifier '{name}' referenced in condition but not defined in detection block"
+                )
+            }
+            CompileError::EmptyQuantifierPattern { pattern } => {
+                write!(
+                    f,
+                    "Quantifier pattern '{pattern}' matched no identifiers in detection block"
+                )
+            }
+            CompileError::UnsupportedPipeAggregation => {
+                write!(f, "Pipe aggregation conditions ('|') are not yet supported")
+            }
         }
     }
 }
@@ -1150,10 +1203,11 @@ impl std::error::Error for CompileError {}
 /// # Errors
 ///
 /// Returns [`CompileError::EmptyCondition`] if `condition` is empty or
-/// contains only whitespace.
-///
-/// Returns [`CompileError::UnexpectedToken`] if the condition expression
-/// contains a syntax error or references an unknown construct.
+/// contains only whitespace, [`CompileError::UnknownIdentifier`] or
+/// [`CompileError::EmptyQuantifierPattern`] if referenced identifiers or
+/// quantifier targets are absent, [`CompileError::UnsupportedPipeAggregation`]
+/// if pipe aggregation (`|`) is used, or [`CompileError::UnexpectedToken`] /
+/// limit errors for malformed or oversized expressions.
 pub fn compile_condition(
     condition: &str,
     identifiers: &[SearchIdentifier],
@@ -1182,6 +1236,9 @@ pub fn compile_condition(
             max_tokens: MAX_CONDITION_TOKENS,
         });
     }
+    if tokens.contains(&Token::Pipe) {
+        return Err(CompileError::UnsupportedPipeAggregation);
+    }
     let known_names: Vec<String> = identifiers.iter().map(|id| id.name.clone()).collect();
     let mut parser = Parser::new(tokens, known_names);
     let node = parser.parse_expr()?;
@@ -1192,6 +1249,20 @@ pub fn compile_condition(
         });
     }
     Ok(node)
+}
+
+/// Compile `condition` and resolve all identifier names against `identifiers`,
+/// failing loudly if any unknown identifier remains.
+pub(crate) fn compile_and_resolve(
+    condition: &str,
+    identifiers: &[SearchIdentifier],
+) -> Result<ResolvedConditionNode, CompileError> {
+    let ast = compile_condition(condition, identifiers)?;
+    let mut ident_index = BTreeMap::new();
+    for (idx, ident) in identifiers.iter().enumerate() {
+        ident_index.entry(ident.name.as_str()).or_insert(idx);
+    }
+    ast.resolve_indices_checked(&ident_index)
 }
 
 #[cfg(test)]
@@ -1564,5 +1635,115 @@ mod tests {
             matches!(err, CompileError::UnexpectedToken { .. }),
             "expected UnexpectedToken for `0 of ...`, got {err:?}"
         );
+    }
+
+    fn make_ident(name: &str) -> SearchIdentifier {
+        SearchIdentifier {
+            name: name.to_string(),
+            groups: vec![],
+        }
+    }
+
+    #[test]
+    fn test_arbitrary_wildcard_globs_in_quantifiers() {
+        let idents = vec![
+            make_ident("sel_proc_win"),
+            make_ident("sel_cmd_win"),
+            make_ident("sel_net_linux"),
+            make_ident("filter_admin"),
+        ];
+
+        // Suffix glob: `*_win`
+        let node = compile_condition("1 of *_win", &idents).unwrap();
+        match &node {
+            ConditionNode::OneOf { count, identifiers } => {
+                assert_eq!(*count, 1);
+                assert_eq!(
+                    identifiers,
+                    &vec!["sel_proc_win".to_string(), "sel_cmd_win".to_string()]
+                );
+            }
+            other => panic!("expected OneOf, got {other:?}"),
+        }
+
+        // Middle glob: `sel_*_win`
+        let node_mid = compile_condition("all of sel_*_win", &idents).unwrap();
+        match &node_mid {
+            ConditionNode::OneOf { count, identifiers } => {
+                assert_eq!(*count, 0);
+                assert_eq!(
+                    identifiers,
+                    &vec!["sel_proc_win".to_string(), "sel_cmd_win".to_string()]
+                );
+            }
+            other => panic!("expected OneOf, got {other:?}"),
+        }
+
+        // Multiple `*` globs: `*_*_win`
+        let node_multi = compile_condition("2 of *_*_win", &idents).unwrap();
+        assert!(matches!(
+            node_multi,
+            ConditionNode::OneOf {
+                count: 2,
+                ref identifiers
+            } if identifiers.len() == 2
+        ));
+    }
+
+    #[test]
+    fn test_rejects_zero_match_wildcards_empty_them_and_bare_wildcards() {
+        let idents = vec![make_ident("sel_1"), make_ident("filter")];
+
+        // Unmatched wildcard pattern in `of`
+        for cond in ["1 of *_missing", "all of sel_*_x", "1 of (sel_1, nope*)"] {
+            let err = compile_condition(cond, &idents).unwrap_err();
+            assert!(
+                matches!(err, CompileError::EmptyQuantifierPattern { .. }),
+                "expected EmptyQuantifierPattern for `{cond}`, got {err:?}"
+            );
+        }
+
+        // `1 of them` / `all of them` with empty known_identifiers
+        for cond in ["1 of them", "all of them"] {
+            let err = compile_condition(cond, &[]).unwrap_err();
+            assert!(
+                matches!(err, CompileError::EmptyQuantifierPattern { ref pattern } if pattern == "them"),
+                "expected EmptyQuantifierPattern for `{cond}` with empty idents, got {err:?}"
+            );
+        }
+
+        // Bare wildcard outside `of`
+        for cond in ["sel*", "not *_1", "sel_1 and filter*"] {
+            let err = compile_condition(cond, &idents).unwrap_err();
+            assert!(
+                matches!(err, CompileError::UnexpectedToken { .. }),
+                "expected UnexpectedToken for bare wildcard `{cond}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rejects_unknown_identifiers_and_pipe_and_checked_resolve() {
+        let idents = vec![make_ident("selection")];
+
+        assert!(matches!(
+            compile_condition("missing", &idents).unwrap_err(),
+            CompileError::UnknownIdentifier { ref name } if name == "missing"
+        ));
+        assert!(matches!(
+            compile_condition("1 of (selection, missing)", &idents).unwrap_err(),
+            CompileError::UnknownIdentifier { ref name } if name == "missing"
+        ));
+        assert!(matches!(
+            compile_condition("selection | count() > 5", &idents).unwrap_err(),
+            CompileError::UnsupportedPipeAggregation
+        ));
+
+        let node = ConditionNode::Identifier("ghost".to_string());
+        let index = BTreeMap::from([("selection", 0)]);
+        assert!(matches!(
+            node.resolve_indices_checked(&index).unwrap_err(),
+            CompileError::UnknownIdentifier { ref name } if name == "ghost"
+        ));
     }
 }

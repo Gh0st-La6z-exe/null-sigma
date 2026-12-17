@@ -221,7 +221,7 @@ pub fn parse_rule_with_limits(
         serde_norway::from_str(yaml).map_err(|e| ParseError::YamlError(e.to_string()))?;
 
     // Step 2: Validate required fields
-    if rule.title.is_empty() {
+    if rule.title.trim().is_empty() {
         return Err(ParseError::MissingField("title".to_string()));
     }
 
@@ -252,8 +252,8 @@ pub fn parse_rules_with_limits(
     yaml: &str,
     limits: ParseLimits,
 ) -> Vec<Result<(SigmaRule, Vec<SearchIdentifier>), ParseError>> {
-    // Normalize Windows (\r\n) and classic Mac (\r) line endings so the
-    // document separator "\n---" reliably splits regardless of source platform.
+    // Normalize Windows (\r\n) and classic Mac (\r) line endings so document
+    // boundary scanning is platform-independent.
     let owned_buf;
     let yaml = if yaml.contains('\r') {
         owned_buf = yaml.replace("\r\n", "\n").replace('\r', "\n");
@@ -262,18 +262,265 @@ pub fn parse_rules_with_limits(
         yaml
     };
 
-    let documents: Vec<&str> = yaml.split("\n---").collect();
-    documents
-        .iter()
+    split_yaml_documents(yaml)
+        .into_iter()
+        .filter(|doc| !is_empty_or_metadata_only(doc))
         .map(|doc| {
-            let trimmed = doc.trim();
-            if trimmed.is_empty() || trimmed == "---" {
-                return Err(ParseError::YamlError("Empty document".to_string()));
-            }
+            let trimmed = strip_leading_doc_separator(doc).trim();
             parse_rule_with_limits(trimmed, limits)
         })
-        .filter(|r| !matches!(r, Err(ParseError::YamlError(e)) if e == "Empty document"))
         .collect()
+}
+
+/// Split a normalized (`\n` line endings) multi-document YAML stream into
+/// per-document slices without splitting on `---` inside indented YAML block
+/// scalars (`|` / `>`) or single/double-quoted scalars.
+fn split_yaml_documents(yaml: &str) -> Vec<&str> {
+    let mut docs = Vec::new();
+    let mut doc_start = 0usize;
+    let mut block_parent_indent: Option<usize> = None;
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+
+    let mut line_start = 0usize;
+    let bytes = yaml.as_bytes();
+    while line_start <= bytes.len() {
+        let line_end = yaml[line_start..]
+            .find('\n')
+            .map_or(bytes.len(), |rel| line_start + rel);
+        let line = &yaml[line_start..line_end];
+
+        if !in_single_quote && !in_double_quote {
+            if let Some(parent_indent) = block_parent_indent {
+                if line.trim().is_empty() {
+                    if line_end == bytes.len() {
+                        break;
+                    }
+                    line_start = line_end + 1;
+                    continue;
+                }
+                let indent = line.bytes().take_while(|&b| b == b' ').count();
+                let is_root_marker = indent == 0
+                    && (is_yaml_doc_marker(line, "---") || is_yaml_doc_marker(line, "..."));
+                if !is_root_marker && indent > parent_indent {
+                    if line_end == bytes.len() {
+                        break;
+                    }
+                    line_start = line_end + 1;
+                    continue;
+                }
+                block_parent_indent = None;
+            }
+
+            if is_yaml_doc_marker(line, "---") {
+                if line_start > doc_start {
+                    docs.push(&yaml[doc_start..line_start]);
+                }
+                doc_start = line_start;
+                if line_end == bytes.len() {
+                    break;
+                }
+                line_start = line_end + 1;
+                continue;
+            }
+
+            if is_yaml_doc_marker(line, "...") {
+                if line_start > doc_start {
+                    docs.push(&yaml[doc_start..line_start]);
+                }
+                doc_start = if line_end < bytes.len() {
+                    line_end + 1
+                } else {
+                    bytes.len()
+                };
+                if line_end == bytes.len() {
+                    break;
+                }
+                line_start = line_end + 1;
+                continue;
+            }
+        }
+
+        let opens_block = scan_yaml_line_state(line, &mut in_single_quote, &mut in_double_quote);
+        if !in_single_quote && !in_double_quote {
+            block_parent_indent = opens_block;
+        }
+
+        if line_end == bytes.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+
+    if doc_start < bytes.len() {
+        docs.push(&yaml[doc_start..]);
+    }
+    docs
+}
+
+fn is_yaml_doc_marker(line: &str, marker: &str) -> bool {
+    line.strip_prefix(marker)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+}
+
+/// Update quote state across `line` and return `Some(parent_indent)` when an
+/// unquoted YAML block scalar (`|` or `>`) starts at the end of this line.
+fn scan_yaml_line_state(
+    line: &str,
+    in_single_quote: &mut bool,
+    in_double_quote: &mut bool,
+) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut comment_start: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if *in_single_quote {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                *in_single_quote = false;
+            }
+            i += 1;
+        } else if *in_double_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                *in_double_quote = false;
+            }
+            i += 1;
+        } else {
+            match b {
+                b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => {
+                    comment_start = Some(i);
+                    break;
+                }
+                b'\'' => *in_single_quote = true,
+                b'"' => *in_double_quote = true,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    if *in_single_quote || *in_double_quote {
+        return None;
+    }
+
+    let code = comment_start.map_or(line, |idx| &line[..idx]);
+    let indent = code.bytes().take_while(|&b| b == b' ').count();
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Extract the scalar token after a mapping colon (`key: |`), sequence
+    // dash (`- |`), or standalone root scalar (`|`).
+    let indicator = if let Some(after_colon) = find_last_unquoted_colon_value(trimmed) {
+        after_colon.trim()
+    } else if let Some(after_dash) = trimmed.strip_prefix('-') {
+        if after_dash.is_empty() || after_dash.starts_with([' ', '\t']) {
+            after_dash.trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    if is_block_scalar_indicator(indicator) {
+        Some(indent)
+    } else {
+        None
+    }
+}
+
+fn find_last_unquoted_colon_value(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut last_colon: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b':' if i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t') => {
+                    last_colon = Some(i);
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    last_colon.map(|idx| &s[idx + 1..])
+}
+
+fn is_block_scalar_indicator(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first != '|' && first != '>' {
+        return false;
+    }
+    let mut seen_chomp = false;
+    let mut seen_digit = false;
+    for ch in chars {
+        match ch {
+            '+' | '-' if !seen_chomp => seen_chomp = true,
+            '1'..='9' if !seen_digit => seen_digit = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_empty_or_metadata_only(doc: &str) -> bool {
+    doc.lines().all(|line| {
+        let trimmed = line.trim();
+        trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("%YAML")
+            || trimmed.starts_with("%TAG")
+            || is_yaml_doc_marker(trimmed, "---")
+            || is_yaml_doc_marker(trimmed, "...")
+    })
+}
+
+fn strip_leading_doc_separator(doc: &str) -> &str {
+    let trimmed_start = doc.trim_start_matches([' ', '\t', '\n']);
+    if let Some(rest) = trimmed_start.strip_prefix("---") {
+        if let Some(nl) = rest.find('\n') {
+            if rest[..nl].trim().is_empty() {
+                return &rest[nl + 1..];
+            }
+        }
+    }
+    trimmed_start
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -300,6 +547,11 @@ fn parse_detection(
         // Skip the "condition" key — it's handled separately
         if name == "condition" {
             continue;
+        }
+        if name == "timeframe" {
+            return Err(ParseError::ValidationError(
+                "Detection 'timeframe' is not supported for stateless single-event matching".into(),
+            ));
         }
 
         if identifiers.len() >= limits.max_identifiers {
@@ -379,21 +631,11 @@ fn parse_search_identifier(
                         max_values: limits.max_values_per_condition,
                     });
                 }
-                let values: Vec<SigmaValue> = seq.iter().map(SigmaValue::from_yaml).collect();
-                vec![FieldConditionGroup {
-                    conditions: vec![FieldCondition {
-                        field: String::new(), // Empty field = keyword match (match any field)
-                        field_folded: String::new(),
-                        values,
-                        values_folded: Vec::new(),
-                        values_match_cache: Vec::new(),
-                        modifiers: vec![ValueModifier::Contains],
-                        field_bit: None,
-                        needs_chars: false,
-                        require_all: false,
-                        has_transforms: false,
-                    }],
-                }]
+                let values = seq
+                    .iter()
+                    .map(SigmaValue::try_from_yaml)
+                    .collect::<Result<Vec<_>, _>>()?;
+                vec![keyword_condition_group(values)]
             }
         }
 
@@ -406,20 +648,9 @@ fn parse_search_identifier(
                     max_values: 0,
                 });
             }
-            vec![FieldConditionGroup {
-                conditions: vec![FieldCondition {
-                    field: String::new(),
-                    field_folded: String::new(),
-                    values: vec![SigmaValue::from_yaml(value)],
-                    values_folded: Vec::new(),
-                    values_match_cache: Vec::new(),
-                    modifiers: vec![ValueModifier::Contains],
-                    field_bit: None,
-                    needs_chars: false,
-                    require_all: false,
-                    has_transforms: false,
-                }],
-            }]
+            vec![keyword_condition_group(vec![SigmaValue::try_from_yaml(
+                value,
+            )?])]
         }
     };
 
@@ -427,6 +658,23 @@ fn parse_search_identifier(
         name: name.to_string(),
         groups,
     })
+}
+
+fn keyword_condition_group(values: Vec<SigmaValue>) -> FieldConditionGroup {
+    FieldConditionGroup {
+        conditions: vec![FieldCondition {
+            field: String::new(), // Empty field = keyword match (match any field)
+            field_folded: String::new(),
+            values,
+            values_folded: Vec::new(),
+            values_match_cache: Vec::new(),
+            modifiers: vec![ValueModifier::Contains],
+            field_bit: None,
+            needs_chars: false,
+            require_all: false,
+            has_transforms: false,
+        }],
+    }
 }
 
 /// Parse a YAML mapping into a `FieldConditionGroup`.
@@ -443,6 +691,9 @@ fn parse_field_map(
     map: &serde_norway::Mapping,
     limits: ParseLimits,
 ) -> Result<FieldConditionGroup, ParseError> {
+    if map.is_empty() {
+        return Err(ParseError::EmptyDetection);
+    }
     if map.len() > limits.max_conditions_per_group {
         return Err(ParseError::ConditionMapLimitExceeded {
             identifier: identifier_name.to_string(),
@@ -461,7 +712,7 @@ fn parse_field_map(
         let (field, modifiers) = parse_field_modifiers(key_str, identifier_name)?;
 
         // Parse value(s)
-        let values = parse_field_values(value);
+        let values = parse_field_values(value, identifier_name, &field)?;
         if values.len() > limits.max_values_per_condition {
             return Err(ParseError::ValueCountLimitExceeded {
                 field: format!("{identifier_name}.{field}"),
@@ -499,17 +750,40 @@ fn parse_field_modifiers(
     key: &str,
     identifier_name: &str,
 ) -> Result<(String, Vec<ValueModifier>), ParseError> {
-    let parts: Vec<&str> = key.split('|').collect();
-    let field = parts[0].to_string();
-    let mut modifiers = Vec::new();
+    let mut parts = key.split('|');
+    let field = parts.next().unwrap_or("").to_string();
+    let modifier_parts: Vec<&str> = parts.collect();
+
+    if modifier_parts.is_empty() && field.is_empty() {
+        return Err(ParseError::ValidationError(format!(
+            "Empty field name in identifier '{identifier_name}'"
+        )));
+    }
+
+    let field_label = format!("{identifier_name}.{field}");
+    let mut modifiers = Vec::with_capacity(modifier_parts.len());
     let mut seen_regex = false;
 
-    for &part in &parts[1..] {
+    for part in modifier_parts {
+        if part.is_empty() {
+            return Err(ParseError::InvalidModifier {
+                field: field_label,
+                modifier: String::new(),
+            });
+        }
+
         let modifier =
             ValueModifier::from_str(part).ok_or_else(|| ParseError::InvalidModifier {
-                field: format!("{identifier_name}.{field}"),
+                field: field_label.clone(),
                 modifier: part.to_string(),
             })?;
+
+        if modifiers.contains(&modifier) {
+            return Err(ParseError::InvalidModifier {
+                field: field_label,
+                modifier: format!("{part} (duplicate modifier)"),
+            });
+        }
 
         // Regex flag sub-modifiers (i/m/s) are only meaningful as flags on a
         // preceding `re` — reject `field|i` etc. so a bare flag can't load as
@@ -520,7 +794,7 @@ fn parse_field_modifiers(
         ) && !seen_regex
         {
             return Err(ParseError::InvalidModifier {
-                field: format!("{identifier_name}.{field}"),
+                field: field_label,
                 modifier: format!("{part} (regex flag without preceding |re)"),
             });
         }
@@ -530,7 +804,65 @@ fn parse_field_modifiers(
         modifiers.push(modifier);
     }
 
+    validate_modifier_combination(&modifiers, &field_label)?;
+
     Ok((field, modifiers))
+}
+
+fn validate_modifier_combination(
+    modifiers: &[ValueModifier],
+    field_label: &str,
+) -> Result<(), ParseError> {
+    if modifiers.contains(&ValueModifier::Exists) && modifiers.len() > 1 {
+        return Err(ParseError::InvalidModifier {
+            field: field_label.to_string(),
+            modifier: "exists (cannot combine with other modifiers)".to_string(),
+        });
+    }
+
+    let mut string_modes = 0usize;
+    let mut non_string_modes = 0usize;
+    let mut has_fieldref = false;
+    let mut has_transform = false;
+
+    for modifier in modifiers {
+        match modifier {
+            ValueModifier::Contains | ValueModifier::StartsWith | ValueModifier::EndsWith => {
+                string_modes += 1;
+            }
+            ValueModifier::Regex
+            | ValueModifier::Cidr
+            | ValueModifier::Gt
+            | ValueModifier::Gte
+            | ValueModifier::Lt
+            | ValueModifier::Lte
+            | ValueModifier::Exists => {
+                non_string_modes += 1;
+            }
+            ValueModifier::FieldRef => has_fieldref = true,
+            m if m.is_transform() => has_transform = true,
+            _ => {}
+        }
+    }
+
+    if string_modes > 1
+        || non_string_modes > 1
+        || (non_string_modes > 0 && (string_modes > 0 || has_fieldref))
+    {
+        return Err(ParseError::InvalidModifier {
+            field: field_label.to_string(),
+            modifier: "conflicting match/comparison modifiers".to_string(),
+        });
+    }
+
+    if has_transform && (non_string_modes > 0 || has_fieldref) {
+        return Err(ParseError::InvalidModifier {
+            field: field_label.to_string(),
+            modifier: "transform modifiers cannot combine with non-string match modes".to_string(),
+        });
+    }
+
+    Ok(())
 }
 
 /// Parse a YAML value into a list of `SigmaValues`.
@@ -539,10 +871,23 @@ fn parse_field_modifiers(
 ///   - Single scalar: `"value"` → vec![`SigmaValue::String("value`")]
 ///   - List: `["val1", "val2"]` → vec![`SigmaValue::String("val1`"), `SigmaValue::String("val2`")]
 ///   - Null: `~` → vec![`SigmaValue::Null`]
-fn parse_field_values(value: &serde_norway::Value) -> Vec<SigmaValue> {
+fn parse_field_values(
+    value: &serde_norway::Value,
+    identifier_name: &str,
+    field: &str,
+) -> Result<Vec<SigmaValue>, ParseError> {
     match value {
-        serde_norway::Value::Sequence(seq) => seq.iter().map(SigmaValue::from_yaml).collect(),
-        _ => vec![SigmaValue::from_yaml(value)],
+        serde_norway::Value::Sequence(seq) => {
+            if seq.is_empty() {
+                return Err(ParseError::ValidationError(format!(
+                    "Empty value list for '{identifier_name}.{field}'"
+                )));
+            }
+            seq.iter()
+                .map(SigmaValue::try_from_yaml)
+                .collect::<Result<Vec<_>, _>>()
+        }
+        _ => Ok(vec![SigmaValue::try_from_yaml(value)?]),
     }
 }
 
@@ -550,18 +895,22 @@ fn parse_field_values(value: &serde_norway::Value) -> Vec<SigmaValue> {
 // Condition Validation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Validate that all identifiers referenced in conditions actually exist.
+/// Validate all condition expressions using [`crate::condition::compile_and_resolve`].
 ///
-/// This catches typos like `condition: selection and filtr` where "filtr"
-/// should be "filter". Without this check, the rule would silently never match
-/// because a non-existent identifier always evaluates to false.
+/// Rejects empty condition lists, pipe aggregation (`|`), syntax errors,
+/// invalid quantifier patterns, and undefined identifier references.
 fn validate_conditions(
     condition: &ConditionExpr,
     identifiers: &[SearchIdentifier],
 ) -> Result<(), ParseError> {
-    let id_names: Vec<&str> = identifiers.iter().map(|id| id.name.as_str()).collect();
+    let conds = condition.conditions();
+    if conds.is_empty() {
+        return Err(ParseError::InvalidCondition(
+            "Condition list cannot be empty".to_string(),
+        ));
+    }
 
-    for cond in condition.conditions() {
+    for cond in conds {
         // Pipe aggregation (e.g., `selection | count() > 5`) is not supported.
         // Fail fast with a clear error rather than allowing compile_condition to
         // silently strip the aggregate clause — a stripped rule would fire on ANY
@@ -574,73 +923,11 @@ fn validate_conditions(
             )));
         }
 
-        // Tokenize and check each word-like token against known identifiers.
-        let tokens = tokenize_condition(cond);
-        for token in &tokens {
-            if is_identifier_token(token)
-                && !id_names.iter().any(|name| {
-                    // Support wildcard references: "selection*" matches "selection_process", etc.
-                    if token.ends_with('*') {
-                        let prefix = &token[..token.len() - 1];
-                        name.starts_with(prefix)
-                    } else {
-                        *name == *token
-                    }
-                })
-            {
-                return Err(ParseError::InvalidCondition(format!(
-                    "Identifier '{token}' referenced in condition but not defined in detection block"
-                )));
-            }
-        }
+        crate::condition::compile_and_resolve(cond, identifiers)
+            .map_err(|err| ParseError::InvalidCondition(err.to_string()))?;
     }
 
     Ok(())
-}
-
-/// Quick tokenizer for condition validation.
-/// Only collects characters that can form valid Sigma identifier names:
-/// alphanumeric, `_`, `-`, `.`, `*`. All other characters — including comparison
-/// operators (`>`, `<`, `=`, `!`), pipes (`|`), and punctuation — are treated
-/// as delimiters and discarded.
-///
-/// This prevents comparison-operator tokens like `>` and numeric literals like
-/// `5` from being mistaken for undefined identifier references in conditions
-/// that use aggregation or non-identifier constructs.
-fn tokenize_condition(condition: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-
-    for ch in condition.chars() {
-        if ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '*' || ch == '.' {
-            current.push(ch);
-        } else if !current.is_empty() {
-            tokens.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-
-    tokens
-}
-
-/// Check if a token is an identifier reference (not a keyword or number).
-fn is_identifier_token(token: &str) -> bool {
-    // Language keywords and aggregation function names used in Sigma conditions.
-    // Note: `tokenize_condition` splits on `|` so it never produces `|` as a token;
-    // numeric literals of any value are caught by the `parse::<u64>()` check below.
-    const KEYWORDS: &[&str] = &[
-        "and", "or", "not", "all", "of", "them", "count", "near", "by", "avg", "sum", "min", "max",
-    ];
-    if KEYWORDS.contains(&token.to_lowercase().as_str()) {
-        return false;
-    }
-    // Covers all numeric quantifiers: 1, 2, 3, …  (`1 of`, `2 of`, …)
-    if token.parse::<u64>().is_ok() {
-        return false;
-    }
-    true
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -680,4 +967,216 @@ fn generate_rule_id(title: &str) -> String {
     let tail_bits = h2 & 0x0000_ffff_ffff_ffff;
 
     format!("{hi32:08x}-{mid16:04x}-{ver_nibble:04x}-{var_bits:04x}-{tail_bits:012x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_whitespace_only_title() {
+        let yaml = "title: \"   \\t\\n\"\nlogsource: {}\ndetection:\n  sel:\n    Image: cmd.exe\n  condition: sel\n";
+        assert!(matches!(
+            parse_rule(yaml),
+            Err(ParseError::MissingField(ref f)) if f == "title"
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_detection_structures_and_non_scalar_leaves() {
+        let empty_map = "title: T\nlogsource: {}\ndetection:\n  sel: {}\n  condition: sel\n";
+        assert!(matches!(
+            parse_rule(empty_map),
+            Err(ParseError::EmptyDetection)
+        ));
+
+        let list_with_empty_map =
+            "title: T\nlogsource: {}\ndetection:\n  sel:\n    - Image: cmd.exe\n    - {}\n  condition: sel\n";
+        assert!(matches!(
+            parse_rule(list_with_empty_map),
+            Err(ParseError::EmptyDetection)
+        ));
+
+        let empty_values =
+            "title: T\nlogsource: {}\ndetection:\n  sel:\n    Image: []\n  condition: sel\n";
+        assert!(matches!(
+            parse_rule(empty_values),
+            Err(ParseError::ValidationError(_))
+        ));
+
+        let nested_map_leaf =
+            "title: T\nlogsource: {}\ndetection:\n  sel:\n    Image:\n      nested: val\n  condition: sel\n";
+        assert!(matches!(
+            parse_rule(nested_map_leaf),
+            Err(ParseError::ValidationError(_))
+        ));
+
+        let nested_seq_leaf =
+            "title: T\nlogsource: {}\ndetection:\n  sel:\n    Image:\n      - a\n      - [b, c]\n  condition: sel\n";
+        assert!(matches!(
+            parse_rule(nested_seq_leaf),
+            Err(ParseError::ValidationError(_))
+        ));
+
+        let mixed_keyword_list =
+            "title: T\nlogsource: {}\ndetection:\n  kw:\n    - good\n    - { bad: 1 }\n  condition: kw\n";
+        assert!(matches!(
+            parse_rule(mixed_keyword_list),
+            Err(ParseError::ValidationError(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_timeframe_in_detection() {
+        let yaml = r#"
+title: Timeframe Rule
+logsource: {}
+detection:
+  sel:
+    CommandLine|contains: whoami
+  timeframe: 5m
+  condition: sel
+"#;
+        let err = parse_rule(yaml).unwrap_err();
+        assert!(
+            matches!(err, ParseError::ValidationError(ref msg) if msg.contains("timeframe")),
+            "expected timeframe ValidationError, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn strict_modifier_validation_and_valid_combinations() {
+        let invalid_keys = [
+            "Image|",
+            "Image||contains",
+            "|",
+            "",
+            "Image|wide|wide",
+            "Image|base64|base64",
+            "Image|base64offset|base64offset",
+            "Image|windash|windash",
+            "Image|contains|contains",
+            "Image|re|re",
+            "Image|all|all",
+            "Image|re|i|i",
+            "Image|contains|startswith",
+            "Image|contains|re",
+            "Count|gt|lt",
+            "Ip|cidr|endswith",
+            "Image|fieldref|re",
+            "Image|fieldref|cidr",
+            "Image|fieldref|gt",
+            "Image|exists|all",
+            "Image|exists|contains",
+            "Image|wide|exists",
+            "Image|wide|re",
+            "Ip|base64|cidr",
+            "Count|windash|gt",
+            "Image|wide|fieldref",
+        ];
+
+        for key in invalid_keys {
+            let yaml = format!(
+                "title: Mod Test\nlogsource: {{}}\ndetection:\n  sel:\n    \"{key}\": val\n  condition: sel\n"
+            );
+            assert!(
+                parse_rule(&yaml).is_err(),
+                "expected modifier key `{key}` to be rejected"
+            );
+        }
+
+        // Valid combinations including keyword modifier forms (`|re`, `|contains`)
+        let valid_yaml = r#"
+title: Valid Modifiers
+logsource: {}
+detection:
+  sel_re:
+    CommandLine|re|all|i|m|s:
+      - '^foo'
+      - 'bar$'
+  sel_kw_re:
+    '|re': 'evil.*cmd'
+  sel_kw_contains:
+    '|contains': 'needle'
+  sel_ref:
+    Image|fieldref|endswith: ParentImage
+  sel_xform:
+    CommandLine|windash|wide|contains|all:
+      - '-enc'
+      - '-nop'
+  condition: sel_re or sel_kw_re or sel_kw_contains or sel_ref or sel_xform
+"#;
+        assert!(parse_rule(valid_yaml).is_ok());
+    }
+
+    #[test]
+    fn parse_rule_unifies_condition_validation_with_compiler() {
+        for bad_cond in [
+            "condition: []",
+            "condition: ''",
+            "condition: '   '",
+            "condition: 'sel and'",
+            "condition: '((sel'",
+            "condition: 'sel*'",
+            "condition: '1 of *_missing'",
+            "condition: 'sel and count'",
+            "condition: '0 of sel*'",
+        ] {
+            let yaml = format!(
+                "title: Cond Test\nlogsource: {{}}\ndetection:\n  sel:\n    Image: cmd.exe\n  {bad_cond}\n"
+            );
+            assert!(
+                parse_rule(&yaml).is_err(),
+                "expected `{bad_cond}` to fail parse_rule"
+            );
+        }
+
+        // Arbitrary glob `*_win` succeeds end-to-end
+        let good_glob = r#"
+title: Wildcard Glob Rule
+logsource: {}
+detection:
+  sel_proc_win:
+    Image: cmd.exe
+  sel_cmd_win:
+    CommandLine|contains: whoami
+  condition: all of *_win
+"#;
+        assert!(parse_rule(good_glob).is_ok());
+    }
+
+    #[test]
+    fn parse_rules_skips_separators_inside_block_and_quoted_scalars() {
+        let multi = "%YAML 1.2\r\n# leading comment\r\n---\r\ntitle: Rule One\r\ndescription: |\r\n  First line\r\n  ---\r\n  Still description with 'unclosed quote\r\n  and # comment\r\nlogsource: {}\r\ndetection:\r\n  sel:\r\n    CommandLine: \"quoted\r\n  ---\r\n  value\"\r\n  condition: sel\r\n...\r\n# between docs\r\n---\r\ntitle: Rule Two\r\ndescription: 'single\r\n  ---\r\n  quoted'\r\nlogsource: {}\r\ndetection:\r\n  sel:\r\n    EventRecordID: 18446744073709551615\r\n  condition: sel\r\n---\r\n";
+        let results = parse_rules(multi);
+        assert_eq!(results.len(), 2, "expected 2 rules, got {results:?}");
+        let (r1, _) = results[0].as_ref().unwrap();
+        let (r2, idents2) = results[1].as_ref().unwrap();
+        assert_eq!(r1.title, "Rule One");
+        assert!(r1.description.contains("---"));
+        assert_eq!(r2.title, "Rule Two");
+        assert_eq!(
+            idents2[0].groups[0].conditions[0].values[0],
+            SigmaValue::String(u64::MAX.to_string())
+        );
+
+        // Unindented `---` inside a quoted scalar is NOT split into two fake docs
+        let col0_quoted =
+            "title: Quoted\nlogsource: {}\ndetection:\n  sel:\n    CommandLine: \"a\n---\nb\"\n  condition: sel\n";
+        let col0_results = parse_rules(col0_quoted);
+        assert_eq!(col0_results.len(), 1);
+        assert!(matches!(col0_results[0], Err(ParseError::YamlError(_))));
+
+        // Per-document max_rule_bytes check preserved
+        let tight = ParseLimits {
+            max_rule_bytes: 80,
+            ..ParseLimits::default()
+        };
+        let limited = parse_rules_with_limits(multi, tight);
+        assert_eq!(limited.len(), 2);
+        assert!(matches!(
+            limited[0],
+            Err(ParseError::RuleSizeLimitExceeded { .. })
+        ));
+    }
 }
