@@ -81,6 +81,27 @@ pub fn extract_image_basename(val: &str, modifiers: &[ValueModifier]) -> Option<
     }
 }
 
+/// Parse a Sigma `EventID` string as an unsigned `u32` from ASCII digits.
+///
+/// Trims surrounding whitespace and handles arbitrary leading zeros while
+/// rejecting signs (`+`/`-`) and non-digit characters so rule indexing and
+/// event evaluation normalize identically.
+#[must_use]
+pub(crate) fn parse_event_id(s: &str) -> Option<u32> {
+    let bytes = s.trim().as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
 /// Extract a literal `EventID` integer from a Sigma field pattern and its modifiers.
 #[doc(hidden)]
 #[must_use]
@@ -88,7 +109,7 @@ pub fn extract_event_id(val: &str, modifiers: &[ValueModifier]) -> Option<u32> {
     if !modifiers.is_empty() {
         return None;
     }
-    val.trim().parse::<u32>().ok()
+    parse_event_id(val)
 }
 
 /// Extract a literal pipe name from a Sigma field pattern and its modifiers.
@@ -96,6 +117,17 @@ pub fn extract_event_id(val: &str, modifiers: &[ValueModifier]) -> Option<u32> {
 #[must_use]
 pub fn extract_pipe_name(val: &str, modifiers: &[ValueModifier]) -> Option<String> {
     extract_image_basename(val, modifiers)
+}
+
+/// Extract an unescaped, trimmed, Unicode-lowercased literal from a Sigma value.
+fn extract_folded_literal(val: &str) -> Option<String> {
+    let literal = pattern_literal(val.trim())?;
+    let folded = literal.trim().to_lowercase();
+    if folded.is_empty() {
+        None
+    } else {
+        Some(folded)
+    }
 }
 
 /// Extract a literal DNS query name from a Sigma field pattern and its modifiers.
@@ -108,30 +140,37 @@ pub fn extract_query_name(val: &str, modifiers: &[ValueModifier]) -> Option<Stri
     if !modifiers.is_empty() {
         return None;
     }
-    let s = val.trim();
-    let literal = pattern_literal(s)?;
-    let folded = literal.to_lowercase();
-    if folded.is_empty() {
-        None
-    } else {
-        Some(folded)
-    }
+    extract_folded_literal(val)
 }
 
-/// Helper to compute required discriminators for a specific set of field names.
-#[allow(clippy::too_many_lines)]
-fn compute_rule_discriminators_custom<T: Ord + Clone>(
-    conditions: &[ConditionNode],
-    identifiers: &[SearchIdentifier],
-    field_names: &[&str],
-    extract_fn: &dyn Fn(&str, &[ValueModifier]) -> Option<T>,
-) -> Option<Vec<T>> {
-    const MAX_UNCONSTRAINED: usize = 12;
-    if identifiers.len() > MAX_UNCONSTRAINED {
+/// Map `f` across every value in `cond`, returning `None` if `cond.values` is empty
+/// or any value fails extraction.
+fn extract_all_values<T, F>(cond: &crate::types::FieldCondition, mut f: F) -> Option<Vec<T>>
+where
+    F: FnMut(&str) -> Option<T>,
+{
+    if cond.values.is_empty() {
         return None;
     }
+    let mut out = Vec::with_capacity(cond.values.len());
+    for val in &cond.values {
+        let s = val.as_str_lossy();
+        out.push(f(&s)?);
+    }
+    Some(out)
+}
 
-    // 1. For each identifier, determine if it strictly requires a set of discriminators.
+/// For each identifier, extract the union of discriminator sets required across all its OR-groups.
+///
+/// An identifier is constrained (`Some(vals)`) iff EVERY non-empty group contains at least one
+/// condition whose extracted values are all valid.
+fn collect_ident_discriminators<T: Ord + Clone, F>(
+    identifiers: &[SearchIdentifier],
+    extract_cond: F,
+) -> Vec<Option<Vec<T>>>
+where
+    F: Fn(&crate::types::FieldCondition) -> Option<Vec<T>>,
+{
     let mut ident_values: Vec<Option<Vec<T>>> = Vec::with_capacity(identifiers.len());
 
     for ident in identifiers {
@@ -148,30 +187,11 @@ fn compute_rule_discriminators_custom<T: Ord + Clone>(
             let mut group_has_cond = false;
 
             for cond in &group.conditions {
-                if !field_names.contains(&cond.field_folded.as_str()) {
-                    continue;
-                }
-
-                if cond.modifiers.contains(&ValueModifier::Exists) {
-                    continue;
-                }
-
-                let mut cond_literals = Vec::with_capacity(cond.values.len());
-                let mut all_values_valid = !cond.values.is_empty();
-
-                for val in &cond.values {
-                    let s = val.as_str_lossy();
-                    if let Some(v) = extract_fn(&s, &cond.modifiers) {
-                        cond_literals.push(v);
-                    } else {
-                        all_values_valid = false;
-                        break;
+                if let Some(lits) = extract_cond(cond) {
+                    if !lits.is_empty() {
+                        group_has_cond = true;
+                        group_values.extend(lits);
                     }
-                }
-
-                if all_values_valid && !cond_literals.is_empty() {
-                    group_has_cond = true;
-                    group_values.extend(cond_literals);
                 }
             }
 
@@ -186,7 +206,7 @@ fn compute_rule_discriminators_custom<T: Ord + Clone>(
         }
 
         if all_groups_have_cond && !group_allowed_sets.is_empty() {
-            let mut union_values: Vec<T> = Vec::new();
+            let mut union_values = Vec::new();
             for g_set in group_allowed_sets {
                 union_values.extend(g_set);
             }
@@ -198,88 +218,180 @@ fn compute_rule_discriminators_custom<T: Ord + Clone>(
         }
     }
 
-    // 2. Collect candidate values across all identifiers.
-    let mut candidate_values: Vec<T> = Vec::new();
-    let mut has_any_constrained_ident = false;
-    for vals in ident_values.iter().flatten() {
-        has_any_constrained_ident = true;
-        candidate_values.extend(vals.clone());
-    }
-    candidate_values.sort_unstable();
-    candidate_values.dedup();
+    ident_values
+}
 
-    if !has_any_constrained_ident || candidate_values.is_empty() || candidate_values.len() > 64 {
+/// Choose a sound hitting set of discriminators from `ident_values`.
+///
+/// A subset `S` of constrained identifiers is sound iff every satisfying truth
+/// assignment of `conditions` sets at least one identifier in `S` to `true`,
+/// without assuming single-value mutual exclusion across distinct identifiers or
+/// multi-field / multi-value events.
+fn select_sound_discriminators<T: Ord + Clone, F>(
+    conditions: &[ConditionNode],
+    identifiers: &[SearchIdentifier],
+    ident_values: &[Option<Vec<T>>],
+    ident_rank: F,
+) -> Option<Vec<T>>
+where
+    F: Fn(&[T]) -> u8,
+{
+    const MAX_UNCONSTRAINED: usize = 12;
+    if identifiers.is_empty() || identifiers.len() > MAX_UNCONSTRAINED {
         return None;
     }
 
-    // 3. Verify that the rule CANNOT fire when ALL constrained identifiers are false.
-    let unconstrained_idents: Vec<&str> = identifiers
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| ident_values[*idx].is_none())
-        .map(|(_, id)| id.name.as_str())
-        .collect();
+    let mut constrained_indices = Vec::new();
+    let mut unconstrained_indices = Vec::new();
+    for (idx, vals) in ident_values.iter().enumerate() {
+        if vals.as_ref().is_some_and(|v| !v.is_empty()) {
+            constrained_indices.push(idx);
+        } else {
+            unconstrained_indices.push(idx);
+        }
+    }
+    if constrained_indices.is_empty() {
+        return None;
+    }
 
     let mut results: HashMap<String, bool> = identifiers
         .iter()
         .map(|ident| (ident.name.clone(), false))
         .collect();
 
-    let mut can_fire_with_no_match = false;
-    for assignment in 0u32..(1u32 << unconstrained_idents.len()) {
-        for id in identifiers {
-            *results.get_mut(&id.name).expect("name present") = false;
+    let num_unconstrained = 1u32 << unconstrained_indices.len();
+    let eval_with_unconstrained = |results: &mut HashMap<String, bool>| -> bool {
+        for u_mask in 0..num_unconstrained {
+            for (bit, &idx) in unconstrained_indices.iter().enumerate() {
+                *results
+                    .get_mut(&identifiers[idx].name)
+                    .expect("name present") = (u_mask >> bit) & 1 == 1;
+            }
+            if conditions.iter().any(|cond| cond.evaluate(results)) {
+                return true;
+            }
         }
-        for (bit, name) in unconstrained_idents.iter().enumerate() {
-            *results.get_mut(*name).expect("name present") = (assignment >> bit) & 1 == 1;
-        }
-        if conditions.iter().any(|cond| cond.evaluate(&results)) {
-            can_fire_with_no_match = true;
-            break;
-        }
-    }
+        false
+    };
 
-    if can_fire_with_no_match {
+    // Verify that the rule CANNOT fire when ALL constrained identifiers are false.
+    if eval_with_unconstrained(&mut results) {
         return None;
     }
 
-    // 4. Prune candidate values
-    let mut valid_values = Vec::with_capacity(candidate_values.len());
-    for val in candidate_values {
-        let active_idents: Vec<&str> = identifiers
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| match &ident_values[*idx] {
-                Some(vals) => vals.contains(&val),
-                None => true,
-            })
-            .map(|(_, id)| id.name.as_str())
-            .collect();
-
-        let mut can_fire_with_val = false;
-        for assignment in 0u32..(1u32 << active_idents.len()) {
-            for id in identifiers {
-                *results.get_mut(&id.name).expect("name present") = false;
-            }
-            for (bit, name) in active_idents.iter().enumerate() {
-                *results.get_mut(*name).expect("name present") = (assignment >> bit) & 1 == 1;
-            }
-            if conditions.iter().any(|cond| cond.evaluate(&results)) {
-                can_fire_with_val = true;
-                break;
-            }
+    // Collect minimal constrained subsets that allow the rule to fire.
+    // Iterating in increasing integer order guarantees every strict subset is tested first.
+    let num_constrained = 1u32 << constrained_indices.len();
+    let mut minimal_clauses: Vec<u32> = Vec::new();
+    for c_mask in 1..num_constrained {
+        if minimal_clauses.iter().copied().any(|k| (k & c_mask) == k) {
+            continue;
         }
-
-        if can_fire_with_val {
-            valid_values.push(val);
+        for (bit, &idx) in constrained_indices.iter().enumerate() {
+            *results
+                .get_mut(&identifiers[idx].name)
+                .expect("name present") = (c_mask >> bit) & 1 == 1;
+        }
+        if eval_with_unconstrained(&mut results) {
+            minimal_clauses.push(c_mask);
         }
     }
 
-    if valid_values.is_empty() {
+    if minimal_clauses.is_empty() {
+        return None;
+    }
+
+    let selected_mask = hit_minimal_clauses(
+        &minimal_clauses,
+        &constrained_indices,
+        ident_values,
+        ident_rank,
+    );
+
+    let mut valid_values = Vec::new();
+    for (bit, &idx) in constrained_indices.iter().enumerate() {
+        if (selected_mask & (1u32 << bit)) != 0 {
+            if let Some(vals) = &ident_values[idx] {
+                valid_values.extend(vals.iter().cloned());
+            }
+        }
+    }
+    valid_values.sort_unstable();
+    valid_values.dedup();
+
+    if valid_values.is_empty() || valid_values.len() > 64 {
         None
     } else {
         Some(valid_values)
     }
+}
+
+/// Force mandatory unit-clause identifiers first, then greedily hit remaining clauses.
+fn hit_minimal_clauses<T, F>(
+    minimal_clauses: &[u32],
+    constrained_indices: &[usize],
+    ident_values: &[Option<Vec<T>>],
+    ident_rank: F,
+) -> u32
+where
+    F: Fn(&[T]) -> u8,
+{
+    let mut selected_mask = 0u32;
+    for &clause in minimal_clauses {
+        if clause.is_power_of_two() {
+            selected_mask |= clause;
+        }
+    }
+
+    loop {
+        let mut best_bit: Option<usize> = None;
+        let mut best_key: Option<(u8, std::cmp::Reverse<usize>, usize)> = None;
+
+        for (bit, &idx) in constrained_indices.iter().enumerate() {
+            if (selected_mask & (1u32 << bit)) != 0 {
+                continue;
+            }
+            let hits = minimal_clauses
+                .iter()
+                .filter(|&&clause| (selected_mask & clause) == 0 && (clause & (1u32 << bit)) != 0)
+                .count();
+            if hits == 0 {
+                continue;
+            }
+            let vals = ident_values[idx].as_ref().expect("constrained");
+            let key = (ident_rank(vals), std::cmp::Reverse(hits), vals.len());
+            if best_key.is_none_or(|cur| key < cur) {
+                best_key = Some(key);
+                best_bit = Some(bit);
+            }
+        }
+
+        match best_bit {
+            Some(bit) => selected_mask |= 1u32 << bit,
+            None => break,
+        }
+    }
+
+    selected_mask
+}
+
+/// Helper to compute required discriminators for a specific set of field names.
+fn compute_rule_discriminators_custom<T: Ord + Clone>(
+    conditions: &[ConditionNode],
+    identifiers: &[SearchIdentifier],
+    field_names: &[&str],
+    extract_fn: &dyn Fn(&str, &[ValueModifier]) -> Option<T>,
+) -> Option<Vec<T>> {
+    let ident_values = collect_ident_discriminators(identifiers, |cond| {
+        if !field_names.contains(&cond.field_folded.as_str())
+            || cond.modifiers.contains(&ValueModifier::Exists)
+        {
+            return None;
+        }
+        extract_all_values(cond, |s| extract_fn(s, &cond.modifiers))
+    });
+
+    select_sound_discriminators(conditions, identifiers, &ident_values, |_| 0)
 }
 
 /// Compute the set of binary basenames strictly required for this rule to fire.
@@ -290,7 +402,7 @@ pub(crate) fn compute_rule_image_discriminators(
     compute_rule_discriminators_custom(
         conditions,
         identifiers,
-        &["image", "originalfilename"],
+        &["image", "originalfilename", "original_file_name"],
         &extract_image_basename,
     )
 }
@@ -303,7 +415,7 @@ pub(crate) fn compute_rule_parent_image_discriminators(
     compute_rule_discriminators_custom(
         conditions,
         identifiers,
-        &["parentimage"],
+        &["parentimage", "parent_image"],
         &extract_image_basename,
     )
 }
@@ -316,7 +428,7 @@ pub(crate) fn compute_rule_image_loaded_discriminators(
     compute_rule_discriminators_custom(
         conditions,
         identifiers,
-        &["imageloaded"],
+        &["imageloaded", "image_loaded"],
         &extract_image_basename,
     )
 }
@@ -381,7 +493,13 @@ pub(crate) fn compute_rule_process_discriminators(
     compute_rule_discriminators_custom(
         conditions,
         identifiers,
-        &["image", "originalfilename", "parentimage"],
+        &[
+            "image",
+            "originalfilename",
+            "original_file_name",
+            "parentimage",
+            "parent_image",
+        ],
         &extract_image_basename,
     )
 }
@@ -396,252 +514,60 @@ pub(crate) enum MultiFieldDiscriminator {
     Company(String),
 }
 
+fn extract_multi_field_cond(
+    cond: &crate::types::FieldCondition,
+) -> Option<Vec<MultiFieldDiscriminator>> {
+    if cond.modifiers.contains(&ValueModifier::Exists) {
+        return None;
+    }
+    match cond.field_folded.as_str() {
+        "image" | "originalfilename" | "original_file_name" => extract_all_values(cond, |s| {
+            extract_image_basename(s, &cond.modifiers).map(MultiFieldDiscriminator::Image)
+        }),
+        "parentimage" | "parent_image" => extract_all_values(cond, |s| {
+            extract_image_basename(s, &cond.modifiers).map(MultiFieldDiscriminator::ParentImage)
+        }),
+        "description" if cond.modifiers.is_empty() => extract_all_values(cond, |s| {
+            extract_folded_literal(s).map(MultiFieldDiscriminator::Description)
+        }),
+        "product" if cond.modifiers.is_empty() => extract_all_values(cond, |s| {
+            extract_folded_literal(s).map(MultiFieldDiscriminator::Product)
+        }),
+        "company" if cond.modifiers.is_empty() => extract_all_values(cond, |s| {
+            extract_folded_literal(s).map(MultiFieldDiscriminator::Company)
+        }),
+        _ => None,
+    }
+}
+
+fn multi_field_selectivity_rank(discs: &[MultiFieldDiscriminator]) -> u8 {
+    discs
+        .iter()
+        .map(|d| match d {
+            MultiFieldDiscriminator::Image(_) => 0,
+            MultiFieldDiscriminator::ParentImage(_) => 1,
+            MultiFieldDiscriminator::Description(_) => 2,
+            MultiFieldDiscriminator::Product(_) => 3,
+            MultiFieldDiscriminator::Company(_) => 4,
+        })
+        .max()
+        .unwrap_or(4)
+}
+
 /// Compute required discriminators across process and PE metadata fields.
 ///
 /// Handles rules specifying OR-groups across multiple fields (e.g. `selection_img: [- Image: '...', - Description: '...', - OriginalFileName: '...']`).
-#[allow(clippy::too_many_lines)]
 pub(crate) fn compute_rule_multi_field_discriminators(
     conditions: &[ConditionNode],
     identifiers: &[SearchIdentifier],
 ) -> Option<Vec<MultiFieldDiscriminator>> {
-    const MAX_UNCONSTRAINED: usize = 12;
-    if identifiers.len() > MAX_UNCONSTRAINED {
-        return None;
-    }
-
-    let mut ident_discriminators: Vec<Option<Vec<MultiFieldDiscriminator>>> =
-        Vec::with_capacity(identifiers.len());
-
-    for ident in identifiers {
-        if ident.groups.is_empty() {
-            ident_discriminators.push(None);
-            continue;
-        }
-
-        let mut group_allowed_sets: Vec<Vec<MultiFieldDiscriminator>> =
-            Vec::with_capacity(ident.groups.len());
-        let mut all_groups_have_cond = true;
-
-        for group in &ident.groups {
-            let mut group_discs: Vec<MultiFieldDiscriminator> = Vec::new();
-            let mut group_has_cond = false;
-
-            for cond in &group.conditions {
-                if cond.modifiers.contains(&ValueModifier::Exists) {
-                    continue;
-                }
-
-                match cond.field_folded.as_str() {
-                    "image" | "originalfilename" => {
-                        let mut valid = !cond.values.is_empty();
-                        let mut lits = Vec::with_capacity(cond.values.len());
-                        for val in &cond.values {
-                            let s = val.as_str_lossy();
-                            if let Some(base) = extract_image_basename(&s, &cond.modifiers) {
-                                lits.push(MultiFieldDiscriminator::Image(base));
-                            } else {
-                                valid = false;
-                                break;
-                            }
-                        }
-                        if valid && !lits.is_empty() {
-                            group_has_cond = true;
-                            group_discs.extend(lits);
-                        }
-                    }
-                    "parentimage" => {
-                        let mut valid = !cond.values.is_empty();
-                        let mut lits = Vec::with_capacity(cond.values.len());
-                        for val in &cond.values {
-                            let s = val.as_str_lossy();
-                            if let Some(base) = extract_image_basename(&s, &cond.modifiers) {
-                                lits.push(MultiFieldDiscriminator::ParentImage(base));
-                            } else {
-                                valid = false;
-                                break;
-                            }
-                        }
-                        if valid && !lits.is_empty() {
-                            group_has_cond = true;
-                            group_discs.extend(lits);
-                        }
-                    }
-                    "description" if cond.modifiers.is_empty() => {
-                        let mut valid = !cond.values.is_empty();
-                        let mut lits = Vec::with_capacity(cond.values.len());
-                        for val in &cond.values {
-                            let s = val.as_str_lossy();
-                            if let Some(lit) = pattern_literal(&s) {
-                                let folded = lit.trim().to_lowercase();
-                                if folded.is_empty() {
-                                    valid = false;
-                                    break;
-                                }
-                                lits.push(MultiFieldDiscriminator::Description(folded));
-                            } else {
-                                valid = false;
-                                break;
-                            }
-                        }
-                        if valid && !lits.is_empty() {
-                            group_has_cond = true;
-                            group_discs.extend(lits);
-                        }
-                    }
-                    "product" if cond.modifiers.is_empty() => {
-                        let mut valid = !cond.values.is_empty();
-                        let mut lits = Vec::with_capacity(cond.values.len());
-                        for val in &cond.values {
-                            let s = val.as_str_lossy();
-                            if let Some(lit) = pattern_literal(&s) {
-                                let folded = lit.trim().to_lowercase();
-                                if folded.is_empty() {
-                                    valid = false;
-                                    break;
-                                }
-                                lits.push(MultiFieldDiscriminator::Product(folded));
-                            } else {
-                                valid = false;
-                                break;
-                            }
-                        }
-                        if valid && !lits.is_empty() {
-                            group_has_cond = true;
-                            group_discs.extend(lits);
-                        }
-                    }
-                    "company" if cond.modifiers.is_empty() => {
-                        let mut valid = !cond.values.is_empty();
-                        let mut lits = Vec::with_capacity(cond.values.len());
-                        for val in &cond.values {
-                            let s = val.as_str_lossy();
-                            if let Some(lit) = pattern_literal(&s) {
-                                let folded = lit.trim().to_lowercase();
-                                if folded.is_empty() {
-                                    valid = false;
-                                    break;
-                                }
-                                lits.push(MultiFieldDiscriminator::Company(folded));
-                            } else {
-                                valid = false;
-                                break;
-                            }
-                        }
-                        if valid && !lits.is_empty() {
-                            group_has_cond = true;
-                            group_discs.extend(lits);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if group_has_cond {
-                group_discs.sort_unstable();
-                group_discs.dedup();
-                group_allowed_sets.push(group_discs);
-            } else {
-                all_groups_have_cond = false;
-                break;
-            }
-        }
-
-        if all_groups_have_cond && !group_allowed_sets.is_empty() {
-            let mut union_discs: Vec<MultiFieldDiscriminator> = Vec::new();
-            for g_set in group_allowed_sets {
-                union_discs.extend(g_set);
-            }
-            union_discs.sort_unstable();
-            union_discs.dedup();
-            ident_discriminators.push(Some(union_discs));
-        } else {
-            ident_discriminators.push(None);
-        }
-    }
-
-    let mut candidate_discs: Vec<MultiFieldDiscriminator> = Vec::new();
-    let mut has_any_constrained_ident = false;
-    for discs in ident_discriminators.iter().flatten() {
-        has_any_constrained_ident = true;
-        candidate_discs.extend(discs.clone());
-    }
-    candidate_discs.sort_unstable();
-    candidate_discs.dedup();
-
-    if !has_any_constrained_ident || candidate_discs.is_empty() {
-        return None;
-    }
-
-    if candidate_discs.len() > 64 {
-        return None;
-    }
-
-    let unconstrained_idents: Vec<&str> = identifiers
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| ident_discriminators[*idx].is_none())
-        .map(|(_, id)| id.name.as_str())
-        .collect();
-
-    let mut results: HashMap<String, bool> = identifiers
-        .iter()
-        .map(|ident| (ident.name.clone(), false))
-        .collect();
-
-    let mut can_fire_with_no_match = false;
-    for assignment in 0u32..(1u32 << unconstrained_idents.len()) {
-        for id in identifiers {
-            *results.get_mut(&id.name).expect("name present") = false;
-        }
-        for (bit, name) in unconstrained_idents.iter().enumerate() {
-            *results.get_mut(*name).expect("name present") = (assignment >> bit) & 1 == 1;
-        }
-        if conditions.iter().any(|cond| cond.evaluate(&results)) {
-            can_fire_with_no_match = true;
-            break;
-        }
-    }
-
-    if can_fire_with_no_match {
-        return None;
-    }
-
-    let mut valid_discs = Vec::with_capacity(candidate_discs.len());
-    for disc in candidate_discs {
-        let active_idents: Vec<&str> = identifiers
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| match &ident_discriminators[*idx] {
-                Some(discs) => discs.contains(&disc),
-                None => true,
-            })
-            .map(|(_, id)| id.name.as_str())
-            .collect();
-
-        let mut can_fire_with_disc = false;
-        for assignment in 0u32..(1u32 << active_idents.len()) {
-            for id in identifiers {
-                *results.get_mut(&id.name).expect("name present") = false;
-            }
-            for (bit, name) in active_idents.iter().enumerate() {
-                *results.get_mut(*name).expect("name present") = (assignment >> bit) & 1 == 1;
-            }
-            if conditions.iter().any(|cond| cond.evaluate(&results)) {
-                can_fire_with_disc = true;
-                break;
-            }
-        }
-
-        if can_fire_with_disc {
-            valid_discs.push(disc);
-        }
-    }
-
-    if valid_discs.is_empty() {
-        None
-    } else {
-        Some(valid_discs)
-    }
+    let ident_discriminators = collect_ident_discriminators(identifiers, extract_multi_field_cond);
+    select_sound_discriminators(
+        conditions,
+        identifiers,
+        &ident_discriminators,
+        multi_field_selectivity_rank,
+    )
 }
 
 /// Find indices of search identifiers that are strictly necessary for the rule to fire.
@@ -725,6 +651,70 @@ fn compute_cond_value_bloom(
     }
 }
 
+/// Syntactic polarity of a search identifier across a rule's condition ASTs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdentPolarity {
+    Unused,
+    PositiveOnly,
+    NegativeOnly,
+    Mixed,
+}
+
+impl IdentPolarity {
+    fn observe(self, negated: bool) -> Self {
+        match (self, negated) {
+            (Self::Unused | Self::PositiveOnly, false) => Self::PositiveOnly,
+            (Self::Unused | Self::NegativeOnly, true) => Self::NegativeOnly,
+            _ => Self::Mixed,
+        }
+    }
+
+    /// True if the identifier can positively enable the rule (positive or mixed polarity).
+    /// Strictly negative identifiers are anti-monotonic: pinning them to `false` is
+    /// maximally permissive when checking rule feasibility.
+    fn may_enable_rule(self) -> bool {
+        matches!(self, Self::PositiveOnly | Self::Mixed)
+    }
+}
+
+fn compute_ident_polarities(
+    conditions: &[ConditionNode],
+    identifiers: &[SearchIdentifier],
+) -> Vec<IdentPolarity> {
+    fn walk(node: &ConditionNode, negated: bool, map: &mut HashMap<&str, IdentPolarity>) {
+        match node {
+            ConditionNode::Identifier(name) => {
+                if let Some(pol) = map.get_mut(name.as_str()) {
+                    *pol = pol.observe(negated);
+                }
+            }
+            ConditionNode::And(l, r) | ConditionNode::Or(l, r) => {
+                walk(l, negated, map);
+                walk(r, negated, map);
+            }
+            ConditionNode::Not(inner) => {
+                walk(inner, !negated, map);
+            }
+            ConditionNode::OneOf { identifiers, .. } => {
+                for name in identifiers {
+                    if let Some(pol) = map.get_mut(name.as_str()) {
+                        *pol = pol.observe(negated);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut map: HashMap<&str, IdentPolarity> = identifiers
+        .iter()
+        .map(|id| (id.name.as_str(), IdentPolarity::Unused))
+        .collect();
+    for cond in conditions {
+        walk(cond, false, &mut map);
+    }
+    identifiers.iter().map(|id| map[id.name.as_str()]).collect()
+}
+
 /// Compute the mandatory 256-bit rolling bigram bloom filter (`Bloom256`) for an identifier on a field.
 ///
 /// Returns `Bloom256::ZERO` if the identifier does not soundly require bigrams on this field.
@@ -734,6 +724,7 @@ pub(crate) fn compute_ident_bloom(ident: &SearchIdentifier, field_folded: &str) 
         return Bloom256::ZERO;
     }
 
+    let target_bit = crate::field_mask::field_bit(field_folded);
     let mut group_blooms: Vec<Bloom256> = Vec::with_capacity(ident.groups.len());
 
     for group in &ident.groups {
@@ -741,11 +732,14 @@ pub(crate) fn compute_ident_bloom(ident: &SearchIdentifier, field_folded: &str) 
         let mut group_has_field = false;
 
         for cond in &group.conditions {
-            if cond.field_folded != field_folded {
+            let field_matches = cond.field_folded == field_folded
+                || target_bit
+                    .is_some_and(|tb| crate::field_mask::field_bit(&cond.field_folded) == Some(tb));
+            if !field_matches {
                 continue;
             }
 
-            // Exists, FieldRef, Wide modifiers do not constrain ASCII literal substrings
+            // Exists, FieldRef, Wide, CIDR, and numeric modifiers do not constrain ASCII literal substrings
             if cond.modifiers.contains(&ValueModifier::Exists)
                 || cond.modifiers.contains(&ValueModifier::FieldRef)
                 || cond.modifiers.contains(&ValueModifier::Wide)
@@ -891,28 +885,29 @@ pub(crate) fn compute_rule_mandatory_bloom(
 
     // Disjunctive branch intersection:
     // If no single identifier is mandatory (e.g. `1 of selection*` or `selection_1 or selection_2`),
-    // check if all positive selection identifiers require the target field with shared needle bigrams.
-    let non_filter_indices: Vec<usize> = identifiers
+    // check all identifiers that can positively enable the rule (regardless of identifier name
+    // prefix such as `filter*`), pinning strictly negative identifiers to `false` (sound by anti-monotonicity).
+    let polarities = compute_ident_polarities(conditions, identifiers);
+    let positive_indices: Vec<usize> = polarities
         .iter()
         .enumerate()
-        .filter(|(_, id)| !id.name.starts_with("filter"))
-        .map(|(idx, _)| idx)
+        .filter_map(|(idx, pol)| pol.may_enable_rule().then_some(idx))
         .collect();
 
-    if !non_filter_indices.is_empty() {
+    if !positive_indices.is_empty() {
         let results: HashMap<String, bool> = identifiers
             .iter()
             .map(|id| (id.name.clone(), false))
             .collect();
 
-        // Soundness check: confirm with truth table evaluation that setting all non-filter
-        // identifiers to false ensures no rule condition can evaluate to true.
+        // Soundness check: with all positive/mixed identifiers set to false and strictly
+        // negative identifiers at their maximally permissive value (false), the rule cannot fire.
         if !conditions.iter().any(|cond| cond.evaluate(&results)) {
             for &(field_name, bit) in &TARGET_FIELDS {
                 let mut disj_bloom: Option<Bloom256> = None;
                 let mut all_branches_have_field = true;
 
-                for &idx in &non_filter_indices {
+                for &idx in &positive_indices {
                     let b = compute_ident_bloom(&identifiers[idx], field_name);
                     if b.is_empty() {
                         all_branches_have_field = false;
@@ -1013,11 +1008,21 @@ pub fn extract_regex_mandatory_bloom(pat: &str) -> Option<Bloom256> {
 
 /// Check if a field condition strictly requires non-ASCII characters after case folding.
 fn cond_requires_non_ascii(cond: &crate::types::FieldCondition) -> bool {
-    if cond.modifiers.contains(&ValueModifier::Exists)
-        || cond.modifiers.contains(&ValueModifier::Wide)
-        || cond.modifiers.contains(&ValueModifier::Regex)
-        || cond.modifiers.iter().any(ValueModifier::is_transform)
-        || cond.values.is_empty()
+    if cond.values.is_empty()
+        || cond.modifiers.iter().any(|m| {
+            m.is_transform()
+                || matches!(
+                    m,
+                    ValueModifier::Exists
+                        | ValueModifier::FieldRef
+                        | ValueModifier::Regex
+                        | ValueModifier::Cidr
+                        | ValueModifier::Gt
+                        | ValueModifier::Gte
+                        | ValueModifier::Lt
+                        | ValueModifier::Lte
+                )
+        })
     {
         return false;
     }
@@ -1066,89 +1071,62 @@ pub(crate) enum BranchCheck {
     Any,
 }
 
+fn extract_basename_check<F1, F2>(
+    cond: &crate::types::FieldCondition,
+    single: F1,
+    multi: F2,
+) -> Option<SingleCheck>
+where
+    F1: FnOnce(String) -> SingleCheck,
+    F2: FnOnce(Vec<String>) -> SingleCheck,
+{
+    let mut bases = extract_all_values(cond, |s| extract_image_basename(s, &cond.modifiers))?;
+    bases.sort_unstable();
+    bases.dedup();
+    if bases.len() == 1 {
+        Some(single(bases.swap_remove(0)))
+    } else {
+        Some(multi(bases))
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<SingleCheck> {
     if cond.modifiers.contains(&ValueModifier::Exists) {
         return None;
     }
 
-    // 1. Image basename
-    if cond.field_folded == "image" {
-        let mut bases = Vec::with_capacity(cond.values.len());
-        let mut all_valid = !cond.values.is_empty();
-        for val in &cond.values {
-            let s = val.as_str_lossy();
-            if let Some(base) = extract_image_basename(&s, &cond.modifiers) {
-                bases.push(base);
-            } else {
-                all_valid = false;
-                break;
-            }
-        }
-        if all_valid && !bases.is_empty() {
-            bases.sort_unstable();
-            bases.dedup();
-            if bases.len() == 1 {
-                return Some(SingleCheck::ImageBasename(bases.swap_remove(0)));
-            }
-            return Some(SingleCheck::ImageBasenameSet(bases));
-        }
-    }
-
-    // 2. OriginalFileName basename
-    if cond.field_folded == "originalfilename" {
-        let mut bases = Vec::with_capacity(cond.values.len());
-        let mut all_valid = !cond.values.is_empty();
-        for val in &cond.values {
-            let s = val.as_str_lossy();
-            if let Some(base) = extract_image_basename(&s, &cond.modifiers) {
-                bases.push(base);
-            } else {
-                all_valid = false;
-                break;
-            }
-        }
-        if all_valid && !bases.is_empty() {
-            bases.sort_unstable();
-            bases.dedup();
-            if bases.len() == 1 {
-                return Some(SingleCheck::OriginalFileBasename(bases.swap_remove(0)));
-            }
-            return Some(SingleCheck::OriginalFileBasenameSet(bases));
-        }
-    }
-
-    // 3. ParentImage basename
-    if cond.field_folded == "parentimage" {
-        let mut bases = Vec::with_capacity(cond.values.len());
-        let mut all_valid = !cond.values.is_empty();
-        for val in &cond.values {
-            let s = val.as_str_lossy();
-            if let Some(base) = extract_image_basename(&s, &cond.modifiers) {
-                bases.push(base);
-            } else {
-                all_valid = false;
-                break;
-            }
-        }
-        if all_valid && !bases.is_empty() {
-            bases.sort_unstable();
-            bases.dedup();
-            if bases.len() == 1 {
-                return Some(SingleCheck::ParentImageBasename(bases.swap_remove(0)));
-            }
-            return Some(SingleCheck::ParentImageBasenameSet(bases));
-        }
+    // 1. Basename discriminators (Image, OriginalFileName, ParentImage)
+    let basename_check = match cond.field_folded.as_str() {
+        "image" => extract_basename_check(
+            cond,
+            SingleCheck::ImageBasename,
+            SingleCheck::ImageBasenameSet,
+        ),
+        "originalfilename" | "original_file_name" => extract_basename_check(
+            cond,
+            SingleCheck::OriginalFileBasename,
+            SingleCheck::OriginalFileBasenameSet,
+        ),
+        "parentimage" | "parent_image" => extract_basename_check(
+            cond,
+            SingleCheck::ParentImageBasename,
+            SingleCheck::ParentImageBasenameSet,
+        ),
+        _ => None,
+    };
+    if let Some(check) = basename_check {
+        return Some(check);
     }
 
     let slot = crate::field_mask::field_bit(&cond.field_folded)?;
 
-    // 4. Non-ASCII check
+    // 2. Non-ASCII check
     if cond_requires_non_ascii(cond) {
         return Some(SingleCheck::FieldNonAscii(slot));
     }
 
-    // 5. Regex mandatory bloom extraction
+    // 3. Regex mandatory bloom extraction
     if cond.modifiers.contains(&ValueModifier::Regex)
         && !cond.modifiers.iter().any(ValueModifier::is_transform)
         && !cond.modifiers.contains(&ValueModifier::FieldRef)
@@ -1171,6 +1149,7 @@ fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<Single
                         Some(prev) => prev.intersect(&b),
                     });
                 } else {
+                    intersect = None;
                     all_have = false;
                     break;
                 }
@@ -1186,7 +1165,7 @@ fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<Single
         }
     }
 
-    // 6. FieldBloom on canonical fields (non-regex)
+    // 4. FieldBloom on canonical fields (non-regex)
     if !cond.modifiers.contains(&ValueModifier::Regex)
         && !cond.modifiers.contains(&ValueModifier::FieldRef)
         && !cond.modifiers.contains(&ValueModifier::Wide)
@@ -1249,7 +1228,7 @@ fn compute_condition_check(cond: &crate::types::FieldCondition) -> Option<Single
         }
     }
 
-    // 7. Field presence check on any canonical field that does not have Exists modifier
+    // 5. Field presence check on any canonical field that does not have Exists modifier
     if !cond
         .values
         .iter()
@@ -1322,6 +1301,65 @@ fn compute_group_check(group: &crate::types::FieldConditionGroup) -> Option<Sing
     }
 }
 
+fn try_merge_basename_checks(checks: &mut Vec<SingleCheck>) -> Option<SingleCheck> {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Image,
+        ParentImage,
+        OriginalFile,
+    }
+
+    let kind = match checks.first()? {
+        SingleCheck::ImageBasename(_) | SingleCheck::ImageBasenameSet(_) => Kind::Image,
+        SingleCheck::ParentImageBasename(_) | SingleCheck::ParentImageBasenameSet(_) => {
+            Kind::ParentImage
+        }
+        SingleCheck::OriginalFileBasename(_) | SingleCheck::OriginalFileBasenameSet(_) => {
+            Kind::OriginalFile
+        }
+        _ => return None,
+    };
+
+    let all_match = checks.iter().all(|c| {
+        matches!(
+            (kind, c),
+            (
+                Kind::Image,
+                SingleCheck::ImageBasename(_) | SingleCheck::ImageBasenameSet(_)
+            ) | (
+                Kind::ParentImage,
+                SingleCheck::ParentImageBasename(_) | SingleCheck::ParentImageBasenameSet(_)
+            ) | (
+                Kind::OriginalFile,
+                SingleCheck::OriginalFileBasename(_) | SingleCheck::OriginalFileBasenameSet(_)
+            )
+        )
+    });
+    if !all_match {
+        return None;
+    }
+
+    let mut union_bases = Vec::new();
+    for c in checks.drain(..) {
+        match c {
+            SingleCheck::ImageBasename(b)
+            | SingleCheck::ParentImageBasename(b)
+            | SingleCheck::OriginalFileBasename(b) => union_bases.push(b),
+            SingleCheck::ImageBasenameSet(bs)
+            | SingleCheck::ParentImageBasenameSet(bs)
+            | SingleCheck::OriginalFileBasenameSet(bs) => union_bases.extend(bs),
+            _ => {}
+        }
+    }
+    union_bases.sort_unstable();
+    union_bases.dedup();
+    Some(match kind {
+        Kind::Image => SingleCheck::ImageBasenameSet(union_bases),
+        Kind::ParentImage => SingleCheck::ParentImageBasenameSet(union_bases),
+        Kind::OriginalFile => SingleCheck::OriginalFileBasenameSet(union_bases),
+    })
+}
+
 fn compute_ident_branch_check(ident: &SearchIdentifier) -> BranchCheck {
     if ident.groups.is_empty() {
         return BranchCheck::Any;
@@ -1341,64 +1379,8 @@ fn compute_ident_branch_check(ident: &SearchIdentifier) -> BranchCheck {
             }
         }
 
-        // Optimization: if all groups are ImageBasename / ImageBasenameSet, merge into one set
-        if checks.iter().all(|c| {
-            matches!(
-                c,
-                SingleCheck::ImageBasename(_) | SingleCheck::ImageBasenameSet(_)
-            )
-        }) {
-            let mut union_bases = Vec::new();
-            for c in checks {
-                match c {
-                    SingleCheck::ImageBasename(b) => union_bases.push(b),
-                    SingleCheck::ImageBasenameSet(bases) => union_bases.extend(bases),
-                    _ => {}
-                }
-            }
-            union_bases.sort_unstable();
-            union_bases.dedup();
-            return BranchCheck::Single(SingleCheck::ImageBasenameSet(union_bases));
-        }
-
-        // Optimization: if all groups are ParentImageBasename / ParentImageBasenameSet, merge
-        if checks.iter().all(|c| {
-            matches!(
-                c,
-                SingleCheck::ParentImageBasename(_) | SingleCheck::ParentImageBasenameSet(_)
-            )
-        }) {
-            let mut union_bases = Vec::new();
-            for c in checks {
-                match c {
-                    SingleCheck::ParentImageBasename(b) => union_bases.push(b),
-                    SingleCheck::ParentImageBasenameSet(bases) => union_bases.extend(bases),
-                    _ => {}
-                }
-            }
-            union_bases.sort_unstable();
-            union_bases.dedup();
-            return BranchCheck::Single(SingleCheck::ParentImageBasenameSet(union_bases));
-        }
-
-        // Optimization: if all groups are OriginalFileBasename / OriginalFileBasenameSet, merge
-        if checks.iter().all(|c| {
-            matches!(
-                c,
-                SingleCheck::OriginalFileBasename(_) | SingleCheck::OriginalFileBasenameSet(_)
-            )
-        }) {
-            let mut union_bases = Vec::new();
-            for c in checks {
-                match c {
-                    SingleCheck::OriginalFileBasename(b) => union_bases.push(b),
-                    SingleCheck::OriginalFileBasenameSet(bases) => union_bases.extend(bases),
-                    _ => {}
-                }
-            }
-            union_bases.sort_unstable();
-            union_bases.dedup();
-            return BranchCheck::Single(SingleCheck::OriginalFileBasenameSet(union_bases));
+        if let Some(merged) = try_merge_basename_checks(&mut checks) {
+            return BranchCheck::Single(merged);
         }
 
         BranchCheck::Disjunction(checks)
@@ -1421,26 +1403,29 @@ impl Default for RuleFeasibility {
     }
 }
 
-/// Compute branch feasibility checks across all positive identifiers of a rule.
+/// Compute branch feasibility checks across all positive or mixed-polarity identifiers of a rule.
 ///
 /// Uses AST truth-table evaluation to map each subset of possible branches to whether
-/// the rule condition could be satisfied.
+/// the rule condition could be satisfied. Strictly negative identifiers are anti-monotonic
+/// and pinned to their maximally permissive value (`false`).
 pub(crate) fn compute_rule_feasibility(
     conditions: &[ConditionNode],
     identifiers: &[SearchIdentifier],
 ) -> RuleFeasibility {
-    let non_filter: Vec<&SearchIdentifier> = identifiers
+    let polarities = compute_ident_polarities(conditions, identifiers);
+    let checked_idents: Vec<&SearchIdentifier> = identifiers
         .iter()
-        .filter(|id| !id.name.starts_with("filter"))
+        .zip(&polarities)
+        .filter_map(|(id, pol)| pol.may_enable_rule().then_some(id))
         .collect();
 
-    if non_filter.is_empty() || non_filter.len() > 32 {
+    if checked_idents.is_empty() || checked_idents.len() > 32 {
         return RuleFeasibility::default();
     }
 
-    let mut checks = Vec::with_capacity(non_filter.len());
+    let mut checks = Vec::with_capacity(checked_idents.len());
     let mut any_count = 0usize;
-    for id in &non_filter {
+    for id in &checked_idents {
         let check = compute_ident_branch_check(id);
         if check == BranchCheck::Any {
             any_count += 1;
@@ -1448,7 +1433,7 @@ pub(crate) fn compute_rule_feasibility(
         checks.push(check);
     }
 
-    if any_count == non_filter.len() {
+    if any_count == checked_idents.len() {
         return RuleFeasibility::default();
     }
 
@@ -1457,7 +1442,7 @@ pub(crate) fn compute_rule_feasibility(
         .map(|id| (id.name.clone(), false))
         .collect();
 
-    let n = non_filter.len();
+    let n = checked_idents.len();
     if n <= 6 {
         let num_masks = 1usize << n;
         let mut feasibility_bitmask = 0u64;
@@ -1468,7 +1453,7 @@ pub(crate) fn compute_rule_feasibility(
                 if (sub_assignment & !possible_mask) != 0 {
                     continue;
                 }
-                for (bit, id) in non_filter.iter().enumerate() {
+                for (bit, id) in checked_idents.iter().enumerate() {
                     *results.get_mut(&id.name).expect("id present") =
                         (sub_assignment >> bit) & 1 == 1;
                 }
@@ -1488,8 +1473,8 @@ pub(crate) fn compute_rule_feasibility(
         }
     } else {
         // For 6 < n <= 32:
-        // Test if the rule can fire when all non-filter branches are false.
-        for id in &non_filter {
+        // Test if the rule can fire when all checked branches are false.
+        for id in &checked_idents {
             *results.get_mut(&id.name).expect("id present") = false;
         }
         let can_fire_all_false = conditions.iter().any(|cond| cond.evaluate(&results));
@@ -1828,5 +1813,513 @@ detection:
             }
             other => panic!("expected SingleCheck::All, got {:?}", other),
         }
+    }
+
+    // ─── P0/P1/P2 Regression Tests ──────────────────────────────────────────
+
+    #[test]
+    fn test_p0_multi_value_regex_with_wildcard_falls_back_to_field_present() {
+        let yaml = r#"
+title: Multi-value regex with match-all fallback
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CommandLine|re:
+            - 'mimikatz'
+            - '.*'
+    condition: selection
+"#;
+        let (_rule, identifiers) = parse_rule(yaml).unwrap();
+        let check = compute_condition_check(&identifiers[0].groups[0].conditions[0])
+            .expect("must return FieldPresent fallback");
+        assert_eq!(check, SingleCheck::FieldPresent(0));
+        assert!(compute_ident_bloom(&identifiers[0], "commandline").is_empty());
+
+        // End-to-end engine must match an event without "mimikatz" via `.*`.
+        let mut engine = crate::SigmaEngine::new();
+        engine.load_rule(yaml).unwrap();
+        let mut event = HashMap::new();
+        event.insert("category".to_string(), "process_creation".to_string());
+        event.insert("product".to_string(), "windows".to_string());
+        event.insert("CommandLine".to_string(), "whoami.exe".to_string());
+        assert_eq!(engine.evaluate_event(&event).len(), 1);
+    }
+
+    #[test]
+    fn test_p0_multi_value_regex_all_constrained_uses_bloom_any_or_shared() {
+        let yaml = r#"
+title: Multi-value regex disjoint bigrams
+logsource:
+    category: process_creation
+detection:
+    selection:
+        CommandLine|re:
+            - 'aaaa.*bbbb'
+            - 'cccc.*dddd'
+    condition: selection
+"#;
+        let (_rule, identifiers) = parse_rule(yaml).unwrap();
+        let check = compute_condition_check(&identifiers[0].groups[0].conditions[0]).unwrap();
+        assert!(matches!(check, SingleCheck::FieldBloomAny { slot: 0, .. }));
+
+        let shared_yaml = r#"
+title: Multi-value regex shared bigrams
+logsource:
+    category: process_creation
+detection:
+    selection:
+        CommandLine|re:
+            - 'Invoke-Mimikatz'
+            - 'Invoke-AllChecks'
+    condition: selection
+"#;
+        let (_rule, shared_ids) = parse_rule(shared_yaml).unwrap();
+        let shared_check = compute_condition_check(&shared_ids[0].groups[0].conditions[0]).unwrap();
+        assert!(matches!(
+            shared_check,
+            SingleCheck::FieldBloom { slot: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn test_p0_step4_and_coupled_branches_in_or_soundness_image() {
+        let yaml = r#"
+title: Coupled Image and OriginalFileName OR Image
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    sel1:
+        Image|endswith: '\cmd.exe'
+    sel2:
+        OriginalFileName: 'evil.exe'
+    sel3:
+        Image|endswith: '\wmic.exe'
+    condition: (sel1 and sel2) or sel3
+"#;
+        let (_rule, identifiers) = parse_rule(yaml).unwrap();
+        let conditions = vec![compile_condition("(sel1 and sel2) or sel3", &identifiers).unwrap()];
+        let discs = compute_rule_image_discriminators(&conditions, &identifiers)
+            .expect("must compute sound discriminators");
+        assert!(discs.contains(&"wmic.exe".to_string()));
+        assert!(discs.contains(&"cmd.exe".to_string()) || discs.contains(&"evil.exe".to_string()));
+
+        let mut engine = crate::SigmaEngine::new();
+        engine.load_rule(yaml).unwrap();
+
+        let mut event = HashMap::new();
+        event.insert("category".to_string(), "process_creation".to_string());
+        event.insert("product".to_string(), "windows".to_string());
+        event.insert(
+            "Image".to_string(),
+            r"C:\Windows\System32\cmd.exe".to_string(),
+        );
+        event.insert("OriginalFileName".to_string(), "evil.exe".to_string());
+        assert_eq!(engine.evaluate_event(&event).len(), 1);
+    }
+
+    #[test]
+    fn test_p0_step4_and_coupled_branches_in_or_soundness_multi_field() {
+        let yaml = r#"
+title: Coupled Image and Description OR ParentImage
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    sel1:
+        Image|endswith: '\cmd.exe'
+    sel2:
+        Description: 'Windows Command Processor'
+    sel3:
+        ParentImage|endswith: '\explorer.exe'
+    condition: (sel1 and sel2) or sel3
+"#;
+        let (_rule, identifiers) = parse_rule(yaml).unwrap();
+        let conditions = vec![compile_condition("(sel1 and sel2) or sel3", &identifiers).unwrap()];
+        let discs = compute_rule_multi_field_discriminators(&conditions, &identifiers)
+            .expect("must compute sound multi-field discriminators");
+        assert!(discs.contains(&MultiFieldDiscriminator::ParentImage(
+            "explorer.exe".to_string()
+        )));
+        assert!(
+            discs.contains(&MultiFieldDiscriminator::Image("cmd.exe".to_string()))
+                || discs.contains(&MultiFieldDiscriminator::Description(
+                    "windows command processor".to_string()
+                ))
+        );
+
+        let mut engine = crate::SigmaEngine::new();
+        engine.load_rule(yaml).unwrap();
+
+        let mut event = HashMap::new();
+        event.insert("category".to_string(), "process_creation".to_string());
+        event.insert("product".to_string(), "windows".to_string());
+        event.insert(
+            "Image".to_string(),
+            r"C:\Windows\System32\cmd.exe".to_string(),
+        );
+        event.insert(
+            "Description".to_string(),
+            "Windows Command Processor".to_string(),
+        );
+        assert_eq!(engine.evaluate_event(&event).len(), 1);
+    }
+
+    #[test]
+    fn test_p0_step4_and_coupled_branches_in_or_soundness_process_and_pruning() {
+        // Process discriminator across Image + ParentImage
+        let yaml = r#"
+title: Coupled Image and ParentImage OR Image
+logsource:
+    category: process_creation
+detection:
+    sel1:
+        Image|endswith: '\cmd.exe'
+    sel2:
+        ParentImage|endswith: '\powershell.exe'
+    sel3:
+        Image|endswith: '\wmic.exe'
+    condition: (sel1 and sel2) or sel3
+"#;
+        let (_rule, identifiers) = parse_rule(yaml).unwrap();
+        let conditions = vec![compile_condition("(sel1 and sel2) or sel3", &identifiers).unwrap()];
+        let proc_discs = compute_rule_process_discriminators(&conditions, &identifiers)
+            .expect("must compute process discriminators");
+        assert!(proc_discs.contains(&"wmic.exe".to_string()));
+        assert!(
+            proc_discs.contains(&"cmd.exe".to_string())
+                || proc_discs.contains(&"powershell.exe".to_string())
+        );
+
+        // Normal `selection and not filter` pruning still eliminates `filter` values
+        let yaml_filter = r#"
+title: Normal negated filter pruning
+logsource:
+    category: process_creation
+detection:
+    selection:
+        Image|endswith: '\powershell.exe'
+    filter:
+        Image|endswith: '\svchost.exe'
+    condition: selection and not filter
+"#;
+        let (_rule, idents_f) = parse_rule(yaml_filter).unwrap();
+        let conds_f = vec![compile_condition("selection and not filter", &idents_f).unwrap()];
+        assert_eq!(
+            compute_rule_image_discriminators(&conds_f, &idents_f),
+            Some(vec!["powershell.exe".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_p0_filter_non_monotonicity_or_and_quantifier_and_double_neg() {
+        // 1. `selection or filter_special`
+        let yaml_or = r#"
+title: Positive filter in OR
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: 'mimikatz'
+    filter_special:
+        Image|endswith: '\evil.exe'
+    condition: selection or filter_special
+"#;
+        let (_r, ids) = parse_rule(yaml_or).unwrap();
+        let conds = vec![compile_condition("selection or filter_special", &ids).unwrap()];
+        let (bit, bloom) = compute_rule_mandatory_bloom(&conds, &ids);
+        assert_eq!(bit, 255);
+        assert!(bloom.is_empty());
+        let feas = compute_rule_feasibility(&conds, &ids);
+        assert_eq!(feas.checks.len(), 2);
+
+        let mut engine = crate::SigmaEngine::new();
+        engine.load_rule(yaml_or).unwrap();
+        let mut ev = HashMap::new();
+        ev.insert("category".to_string(), "process_creation".to_string());
+        ev.insert("product".to_string(), "windows".to_string());
+        ev.insert("Image".to_string(), r"C:\Temp\evil.exe".to_string());
+        ev.insert("CommandLine".to_string(), "evil.exe --quiet".to_string());
+        assert_eq!(engine.evaluate_event(&ev).len(), 1);
+
+        // 2. `1 of them` with `filter_special`
+        let yaml_one_of = r#"
+title: Positive filter in 1 of them
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: 'sekurlsa'
+    filter_special:
+        User: 'NT AUTHORITY\SYSTEM'
+    condition: 1 of them
+"#;
+        let (_r, ids_one) = parse_rule(yaml_one_of).unwrap();
+        let conds_one = vec![compile_condition("1 of them", &ids_one).unwrap()];
+        assert_eq!(
+            compute_rule_mandatory_bloom(&conds_one, &ids_one),
+            (255, Bloom256::ZERO)
+        );
+        let feas_one = compute_rule_feasibility(&conds_one, &ids_one);
+        assert_eq!(feas_one.checks.len(), 2);
+
+        let mut engine_one = crate::SigmaEngine::new();
+        engine_one.load_rule(yaml_one_of).unwrap();
+        let mut ev_one = HashMap::new();
+        ev_one.insert("category".to_string(), "process_creation".to_string());
+        ev_one.insert("product".to_string(), "windows".to_string());
+        ev_one.insert("User".to_string(), r"NT AUTHORITY\SYSTEM".to_string());
+        ev_one.insert("CommandLine".to_string(), "whoami".to_string());
+        assert_eq!(engine_one.evaluate_event(&ev_one).len(), 1);
+
+        // 3. `not (selection and not filter_special)`
+        let yaml_double_neg = r#"
+title: Double negation on filter_special
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: 'mimikatz'
+    filter_special:
+        Image|endswith: '\cmd.exe'
+    condition: not (selection and not filter_special)
+"#;
+        let (_r, ids_dn) = parse_rule(yaml_double_neg).unwrap();
+        let conds_dn =
+            vec![compile_condition("not (selection and not filter_special)", &ids_dn).unwrap()];
+        assert_eq!(
+            compute_rule_mandatory_bloom(&conds_dn, &ids_dn),
+            (255, Bloom256::ZERO)
+        );
+        let feas_dn = compute_rule_feasibility(&conds_dn, &ids_dn);
+        // Possible mask 0 (all checked false) must still pass because selection=false makes it true.
+        assert_ne!(feas_dn.feasibility_bitmask & 1, 0);
+
+        let mut engine_dn = crate::SigmaEngine::new();
+        engine_dn.load_rule(yaml_double_neg).unwrap();
+        let mut ev_dn = HashMap::new();
+        ev_dn.insert("category".to_string(), "process_creation".to_string());
+        ev_dn.insert("product".to_string(), "windows".to_string());
+        ev_dn.insert(
+            "Image".to_string(),
+            r"C:\Windows\System32\notepad.exe".to_string(),
+        );
+        ev_dn.insert("CommandLine".to_string(), "notepad.exe".to_string());
+        assert_eq!(engine_dn.evaluate_event(&ev_dn).len(), 1);
+
+        // 4. Normal `selection and not filter` still excludes strictly negative `filter`
+        let yaml_norm = r#"
+title: Normal selection and not filter
+logsource:
+    category: process_creation
+detection:
+    selection:
+        CommandLine|contains: 'mimikatz'
+    filter:
+        Image|endswith: '\trusted.exe'
+    condition: selection and not filter
+"#;
+        let (_r, ids_norm) = parse_rule(yaml_norm).unwrap();
+        let conds_norm = vec![compile_condition("selection and not filter", &ids_norm).unwrap()];
+        let feas_norm = compute_rule_feasibility(&conds_norm, &ids_norm);
+        assert_eq!(feas_norm.checks.len(), 1);
+    }
+
+    #[test]
+    fn test_p0_cond_requires_non_ascii_rejects_fieldref_and_special_modifiers() {
+        let yaml = r#"
+title: Non-ASCII FieldRef Target
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        Image|fieldref: 'İmage2'
+    condition: selection
+"#;
+        let (_r, ids) = parse_rule(yaml).unwrap();
+        let cond = &ids[0].groups[0].conditions[0];
+        assert!(!cond_requires_non_ascii(cond));
+        assert_eq!(
+            compute_condition_check(cond),
+            Some(SingleCheck::FieldPresent(1))
+        );
+
+        let mut engine = crate::SigmaEngine::new();
+        engine.load_rule(yaml).unwrap();
+        let mut ev = HashMap::new();
+        ev.insert("category".to_string(), "process_creation".to_string());
+        ev.insert("product".to_string(), "windows".to_string());
+        ev.insert(
+            "Image".to_string(),
+            r"C:\Windows\System32\cmd.exe".to_string(),
+        );
+        ev.insert(
+            "İmage2".to_string(),
+            r"C:\Windows\System32\cmd.exe".to_string(),
+        );
+        assert_eq!(engine.evaluate_event(&ev).len(), 1);
+
+        // Also reject Cidr, Gt, Gte, Lt, Lte, Exists, Regex, Wide/Base64
+        for (field, val) in [
+            ("CommandLine|cidr", "10.0.0.0/8"),
+            ("ProcessId|gt", "ü"),
+            ("ProcessId|gte", "ü"),
+            ("ProcessId|lt", "ü"),
+            ("ProcessId|lte", "ü"),
+            ("CommandLine|exists", "ü"),
+            ("CommandLine|re", "ü"),
+            ("CommandLine|wide", "ü"),
+            ("CommandLine|base64", "ü"),
+        ] {
+            let rule_yaml = format!(
+                "title: Mod\nlogsource: {{}}\ndetection:\n  sel:\n    {field}: '{val}'\n  condition: sel\n"
+            );
+            let (_r, mod_ids) = parse_rule(&rule_yaml).unwrap();
+            assert!(
+                !cond_requires_non_ascii(&mod_ids[0].groups[0].conditions[0]),
+                "must reject {field}"
+            );
+        }
+
+        // Plain non-ASCII string literal still emits FieldNonAscii
+        let plain_yaml = r#"
+title: Plain Non-ASCII
+logsource: {}
+detection:
+    sel:
+        CommandLine|contains: 'straße'
+    condition: sel
+"#;
+        let (_r, plain_ids) = parse_rule(plain_yaml).unwrap();
+        assert!(cond_requires_non_ascii(
+            &plain_ids[0].groups[0].conditions[0]
+        ));
+        assert_eq!(
+            compute_condition_check(&plain_ids[0].groups[0].conditions[0]),
+            Some(SingleCheck::FieldNonAscii(0))
+        );
+    }
+
+    #[test]
+    fn test_p1_parse_event_id_and_extract_event_id() {
+        assert_eq!(parse_event_id("4688"), Some(4688));
+        assert_eq!(parse_event_id("  4688  "), Some(4688));
+        assert_eq!(parse_event_id("00000004688"), Some(4688));
+        assert_eq!(parse_event_id("00000000000000"), Some(0));
+        assert_eq!(parse_event_id("4294967295"), Some(u32::MAX));
+
+        assert_eq!(parse_event_id(""), None);
+        assert_eq!(parse_event_id("   "), None);
+        assert_eq!(parse_event_id("+4688"), None);
+        assert_eq!(parse_event_id("-4688"), None);
+        assert_eq!(parse_event_id("4294967296"), None);
+        assert_eq!(parse_event_id("99999999999"), None);
+        assert_eq!(parse_event_id("468*"), None);
+        assert_eq!(parse_event_id("abc"), None);
+        assert_eq!(parse_event_id("٤٦٨٨"), None);
+
+        assert_eq!(extract_event_id("00000004688", &[]), Some(4688));
+        assert_eq!(extract_event_id("+4688", &[]), None);
+        assert_eq!(extract_event_id("4688", &[ValueModifier::Contains]), None);
+    }
+
+    #[test]
+    fn test_p2_snake_case_canonical_fields_and_wide_guards() {
+        let yaml = r#"
+title: Snake case fields
+logsource: {}
+detection:
+    sel_img:
+        original_file_name: 'Cmd.Exe'
+    sel_parent:
+        parent_image|endswith: '\explorer.exe'
+    sel_loaded:
+        image_loaded|endswith: '\amsi.dll'
+    sel_eid:
+        event_id: '00000004688'
+    sel_pipe:
+        pipe_name|endswith: '\mojo'
+    sel_query:
+        query_name: 'Evil.COM'
+    sel_target:
+        target_filename|endswith: '\payload.exe'
+    sel_cmd:
+        command_line|contains: 'mimikatz'
+    condition: sel_img
+"#;
+        let (_r, ids) = parse_rule(yaml).unwrap();
+        let c_img = vec![compile_condition("sel_img", &ids).unwrap()];
+        assert_eq!(
+            compute_rule_image_discriminators(&c_img, &ids),
+            Some(vec!["cmd.exe".to_string()])
+        );
+        let c_parent = vec![compile_condition("sel_parent", &ids).unwrap()];
+        assert_eq!(
+            compute_rule_parent_image_discriminators(&c_parent, &ids),
+            Some(vec!["explorer.exe".to_string()])
+        );
+        let c_loaded = vec![compile_condition("sel_loaded", &ids).unwrap()];
+        assert_eq!(
+            compute_rule_image_loaded_discriminators(&c_loaded, &ids),
+            Some(vec!["amsi.dll".to_string()])
+        );
+        let c_eid = vec![compile_condition("sel_eid", &ids).unwrap()];
+        assert_eq!(
+            compute_rule_event_id_discriminators(&c_eid, &ids),
+            Some(vec![4688])
+        );
+        let c_pipe = vec![compile_condition("sel_pipe", &ids).unwrap()];
+        assert_eq!(
+            compute_rule_pipe_name_discriminators(&c_pipe, &ids),
+            Some(vec!["mojo".to_string()])
+        );
+        let c_query = vec![compile_condition("sel_query", &ids).unwrap()];
+        assert_eq!(
+            compute_rule_query_name_discriminators(&c_query, &ids),
+            Some(vec!["evil.com".to_string()])
+        );
+        let c_target = vec![compile_condition("sel_target", &ids).unwrap()];
+        assert_eq!(
+            compute_rule_target_filename_discriminators(&c_target, &ids),
+            Some(vec!["payload.exe".to_string()])
+        );
+        let c_cmd = vec![compile_condition("sel_cmd", &ids).unwrap()];
+        let (bit, bloom) = compute_rule_mandatory_bloom(&c_cmd, &ids);
+        assert_eq!(bit, 0);
+        assert!(!bloom.is_empty());
+
+        // Check compute_condition_check for snake_case basename fields
+        let sel_img = ids.iter().find(|i| i.name == "sel_img").unwrap();
+        let sel_parent = ids.iter().find(|i| i.name == "sel_parent").unwrap();
+        assert_eq!(
+            compute_condition_check(&sel_img.groups[0].conditions[0]),
+            Some(SingleCheck::OriginalFileBasename("cmd.exe".to_string()))
+        );
+        assert_eq!(
+            compute_condition_check(&sel_parent.groups[0].conditions[0]),
+            Some(SingleCheck::ParentImageBasename("explorer.exe".to_string()))
+        );
+
+        // Wide guard preserved for unfinalized callers
+        let wide_yaml = r#"
+title: Wide guard
+logsource: {}
+detection:
+    sel:
+        CommandLine|wide|contains: 'mimikatz'
+    condition: sel
+"#;
+        let (_r, wide_ids) = parse_rule(wide_yaml).unwrap();
+        assert!(compute_ident_bloom(&wide_ids[0], "commandline").is_empty());
+        assert_eq!(
+            compute_condition_check(&wide_ids[0].groups[0].conditions[0]),
+            Some(SingleCheck::FieldPresent(0))
+        );
     }
 }
