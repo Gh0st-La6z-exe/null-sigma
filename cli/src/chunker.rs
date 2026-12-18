@@ -74,9 +74,16 @@ impl<R: Read> Chunker<R> {
         }
         self.compact();
         if self.len == self.buf.len() {
-            let grow_to = (self.buf.len() * 2)
-                .max(self.buf.len() + self.target_chunk_bytes)
-                .min(self.max_line_bytes.saturating_add(64));
+            let max_buf = self
+                .max_line_bytes
+                .saturating_add(64)
+                .max(self.target_chunk_bytes);
+            let grow_to = self
+                .buf
+                .len()
+                .saturating_mul(2)
+                .max(self.buf.len().saturating_add(self.target_chunk_bytes))
+                .min(max_buf);
             if grow_to <= self.buf.len() {
                 return Ok(0);
             }
@@ -98,62 +105,71 @@ impl<R: Read> Chunker<R> {
         &self.buf[self.pos..self.len]
     }
 
+    /// Scan `available()` from `pos`, validating every line against `max_line_bytes`
+    /// (excluding the trailing `\n`). Stops at the first oversized line so valid
+    /// preceding lines are emitted before the oversize marker.
+    fn scan_available(&self) -> ScanOutcome {
+        let avail = self.available();
+        if avail.is_empty() {
+            return ScanOutcome::NeedMore {
+                valid_prefix_len: 0,
+            };
+        }
+
+        let mut last_nl: Option<usize> = None;
+        let mut valid_prefix_len = 0usize;
+        for seg in avail.split_inclusive(|&b| b == b'\n') {
+            let has_nl = seg.last() == Some(&b'\n');
+            let line_len = if has_nl { seg.len() - 1 } else { seg.len() };
+            if line_len > self.max_line_bytes {
+                return if valid_prefix_len > 0 {
+                    ScanOutcome::EmitChunk(valid_prefix_len)
+                } else {
+                    ScanOutcome::OversizeAtStart
+                };
+            }
+            if has_nl {
+                valid_prefix_len += seg.len();
+                last_nl = Some(valid_prefix_len - 1);
+            } else if self.eof {
+                valid_prefix_len += seg.len();
+            }
+        }
+
+        if self.eof && valid_prefix_len > 0 {
+            return ScanOutcome::EmitChunk(valid_prefix_len);
+        }
+        if let Some(nl_idx) = last_nl {
+            let complete_len = nl_idx + 1;
+            if complete_len >= self.target_chunk_bytes {
+                return ScanOutcome::EmitChunk(complete_len);
+            }
+            return ScanOutcome::NeedMore {
+                valid_prefix_len: complete_len,
+            };
+        }
+        ScanOutcome::NeedMore {
+            valid_prefix_len: 0,
+        }
+    }
+
     /// Next ordered chunk item, or `Ok(None)` at clean EOF.
     pub fn next_item(&mut self) -> Result<Option<ChunkItem>, String> {
         loop {
             debug_assert!(self.pos <= self.len);
 
-            // Incomplete current line (no newline yet) longer than max?
-            let avail = self.available();
-            let nl_in_avail = avail.iter().position(|&b| b == b'\n');
-            if nl_in_avail.is_none() && avail.len() > self.max_line_bytes {
-                return self.drain_oversize_line();
-            }
-
-            if let Some(first_nl) = avail.iter().rposition(|&b| b == b'\n') {
-                let complete_len = first_nl + 1;
-                if complete_len >= self.target_chunk_bytes || self.eof {
-                    return Ok(Some(self.take_data_chunk(complete_len)));
-                }
-                // Try to accumulate a larger chunk.
-                let n = self.fill()?;
-                if n == 0 {
-                    // Recompute after possible compact inside fill.
-                    let avail = self.available();
-                    if let Some(rel) = avail.iter().rposition(|&b| b == b'\n') {
-                        return Ok(Some(self.take_data_chunk(rel + 1)));
+            match self.scan_available() {
+                ScanOutcome::EmitChunk(len) => return Ok(Some(self.take_data_chunk(len))),
+                ScanOutcome::OversizeAtStart => return self.drain_oversize_line(),
+                ScanOutcome::NeedMore { valid_prefix_len } => {
+                    if self.eof {
+                        return Ok(None);
                     }
-                    // Fall through to eof / more logic.
-                } else {
-                    continue;
+                    let n = self.fill()?;
+                    if n == 0 && valid_prefix_len > 0 {
+                        return Ok(Some(self.take_data_chunk(valid_prefix_len)));
+                    }
                 }
-            }
-
-            if self.eof {
-                let avail = self.available();
-                if avail.is_empty() {
-                    return Ok(None);
-                }
-                if avail.iter().position(|&b| b == b'\n').is_none()
-                    && avail.len() > self.max_line_bytes
-                {
-                    return self.drain_oversize_line();
-                }
-                if let Some(rel) = avail.iter().rposition(|&b| b == b'\n') {
-                    return Ok(Some(self.take_data_chunk(rel + 1)));
-                }
-                // Final unterminated line.
-                if avail.len() > self.max_line_bytes {
-                    return self.drain_oversize_line();
-                }
-                let n = avail.len();
-                return Ok(Some(self.take_data_chunk(n)));
-            }
-
-            let before = self.len - self.pos;
-            let n = self.fill()?;
-            if n == 0 && (self.len - self.pos) == before && !self.eof {
-                self.eof = true;
             }
         }
     }
@@ -190,19 +206,15 @@ impl<R: Read> Chunker<R> {
             if self.eof {
                 return Ok(Some(ChunkItem::LineTooLarge { id, line_number }));
             }
-            let n = self.fill()?;
-            if n == 0 && self.eof {
-                return Ok(Some(ChunkItem::LineTooLarge { id, line_number }));
-            }
-            // Still one giant line with no newline — discard buffer and continue.
-            if self.available().len() > self.max_line_bytes
-                && self.available().iter().all(|&b| b != b'\n')
-            {
-                self.pos = 0;
-                self.len = 0;
-            }
+            let _ = self.fill()?;
         }
     }
+}
+
+enum ScanOutcome {
+    EmitChunk(usize),
+    OversizeAtStart,
+    NeedMore { valid_prefix_len: usize },
 }
 
 fn count_lines(bytes: &[u8]) -> u64 {
@@ -277,6 +289,114 @@ mod tests {
                 assert!(bytes.starts_with(b"{\"Image\""));
             }
             other => panic!("expected data after oversize, got {other:?}"),
+        }
+        assert!(c.next_item().unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_lines_in_former_plus_64_bypass_range() {
+        for extra in [1usize, 10, 64, 65] {
+            let max = 50;
+            let mut data = vec![b'a'; max + extra];
+            data.push(b'\n');
+            data.extend_from_slice(br#"{"ok":1}"#);
+            data.push(b'\n');
+
+            let mut c = Chunker::new(Cursor::new(data), max);
+            match c.next_item().unwrap() {
+                Some(ChunkItem::LineTooLarge {
+                    id: 0,
+                    line_number: 1,
+                }) => {}
+                other => panic!("extra={extra}: expected LineTooLarge, got {other:?}"),
+            }
+            match c.next_item().unwrap() {
+                Some(ChunkItem::Data {
+                    id: 1,
+                    start_line: 2,
+                    bytes,
+                }) => assert_eq!(
+                    bytes,
+                    br#"{"ok":1}"#.iter().chain(b"\n").copied().collect::<Vec<_>>()
+                ),
+                other => panic!("extra={extra}: expected valid line after oversize, got {other:?}"),
+            }
+            assert!(c.next_item().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn accepts_exact_max_line_bytes_and_rejects_plus_one_at_eof() {
+        let max = 50;
+        let exact: Vec<u8> = std::iter::repeat_n(b'a', max)
+            .chain(b"\n".iter().copied())
+            .collect();
+        let mut c = Chunker::new(Cursor::new(exact.clone()), max);
+        match c.next_item().unwrap() {
+            Some(ChunkItem::Data {
+                id: 0,
+                start_line: 1,
+                bytes,
+            }) => assert_eq!(bytes, exact),
+            other => panic!("expected exact max line to be accepted, got {other:?}"),
+        }
+        assert!(c.next_item().unwrap().is_none());
+
+        let over_eof = vec![b'b'; max + 1];
+        let mut c = Chunker::new(Cursor::new(over_eof), max);
+        match c.next_item().unwrap() {
+            Some(ChunkItem::LineTooLarge {
+                id: 0,
+                line_number: 1,
+            }) => {}
+            other => panic!("expected unterminated max+1 line to be rejected, got {other:?}"),
+        }
+        assert!(c.next_item().unwrap().is_none());
+    }
+
+    #[test]
+    fn splits_valid_prefix_before_oversize_line_in_same_buffer() {
+        let max = 40;
+        let mut data = Vec::new();
+        data.extend_from_slice(b"{\"a\":1}\n");
+        data.extend(std::iter::repeat_n(b'z', max + 10));
+        data.push(b'\n');
+        data.extend_from_slice(b"{\"b\":2}\n");
+
+        let mut c = Chunker::new(Cursor::new(data), max);
+        match c.next_item().unwrap() {
+            Some(ChunkItem::Data {
+                id: 0,
+                start_line: 1,
+                bytes,
+            }) => assert_eq!(bytes, b"{\"a\":1}\n"),
+            other => panic!("expected valid prefix chunk, got {other:?}"),
+        }
+        match c.next_item().unwrap() {
+            Some(ChunkItem::LineTooLarge {
+                id: 1,
+                line_number: 2,
+            }) => {}
+            other => panic!("expected oversize marker for line 2, got {other:?}"),
+        }
+        match c.next_item().unwrap() {
+            Some(ChunkItem::Data {
+                id: 2,
+                start_line: 3,
+                bytes,
+            }) => assert_eq!(bytes, b"{\"b\":2}\n"),
+            other => panic!("expected line 3 after oversize, got {other:?}"),
+        }
+        assert!(c.next_item().unwrap().is_none());
+    }
+
+    #[test]
+    fn saturating_growth_handles_huge_max_line_bytes() {
+        let input = b"{\"a\":1}\n";
+        let mut c = Chunker::new(Cursor::new(&input[..]), usize::MAX);
+        match c.next_item().unwrap() {
+            Some(ChunkItem::Data { bytes, .. }) => assert_eq!(bytes, input),
+            other => panic!("expected data chunk, got {other:?}"),
         }
         assert!(c.next_item().unwrap().is_none());
     }

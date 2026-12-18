@@ -21,7 +21,12 @@ use std::time::Duration;
 use ingest::{EmitOptions, IngestConfig, OnErrorMode, DEFAULT_MAX_LINE_BYTES};
 use null_sigma::json::FlattenOptions;
 use output::OutputFormat;
-use pipeline::run_pipeline;
+use pipeline::{resolve_threads, run_pipeline};
+
+enum ParseOutcome {
+    Run(Args),
+    Help,
+}
 
 struct Args {
     threads: usize,
@@ -36,8 +41,26 @@ struct Args {
     events_path: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut iter = std::env::args().skip(1);
+fn next_flag_value(
+    inline: Option<&str>,
+    iter: &mut impl Iterator<Item = String>,
+    missing_msg: &str,
+) -> Result<String, String> {
+    match inline {
+        Some(v) => Ok(v.to_string()),
+        None => iter.next().ok_or_else(|| missing_msg.to_string()),
+    }
+}
+
+fn parse_args() -> Result<ParseOutcome, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(args: I) -> Result<ParseOutcome, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
     let mut threads = 1usize;
     let mut on_error = OnErrorMode::Continue;
     let mut max_line_bytes = DEFAULT_MAX_LINE_BYTES;
@@ -47,69 +70,65 @@ fn parse_args() -> Result<Args, String> {
     let mut flush_alerts = false;
     let mut rule_dir: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
+    let mut end_of_options = false;
 
     while let Some(arg) = iter.next() {
-        if arg == "--rules" {
-            let p = iter
-                .next()
-                .ok_or_else(|| "--rules requires a directory path".to_string())?;
-            rule_dir = Some(PathBuf::from(p));
-        } else if let Some(p) = arg.strip_prefix("--rules=") {
-            rule_dir = Some(PathBuf::from(p));
-        } else if arg == "--threads" {
-            let n = iter
-                .next()
-                .ok_or_else(|| "--threads requires a value".to_string())?;
-            threads = n
-                .parse()
-                .map_err(|_| format!("invalid --threads value: {n}"))?;
-        } else if let Some(n) = arg.strip_prefix("--threads=") {
-            threads = n
-                .parse()
-                .map_err(|_| format!("invalid --threads value: {n}"))?;
-        } else if arg == "--on-error" {
-            let mode = iter
-                .next()
-                .ok_or_else(|| "--on-error requires a value".to_string())?;
-            on_error = parse_on_error_mode(&mode)?;
-        } else if let Some(mode) = arg.strip_prefix("--on-error=") {
-            on_error = parse_on_error_mode(mode)?;
-        } else if arg == "--max-line-bytes" {
-            let n = iter
-                .next()
-                .ok_or_else(|| "--max-line-bytes requires a value".to_string())?;
-            max_line_bytes = parse_positive_usize("--max-line-bytes", &n)?;
-        } else if let Some(n) = arg.strip_prefix("--max-line-bytes=") {
-            max_line_bytes = parse_positive_usize("--max-line-bytes", n)?;
-        } else if arg == "--max-error-samples" {
-            let n = iter
-                .next()
-                .ok_or_else(|| "--max-error-samples requires a value".to_string())?;
-            max_error_samples = n
-                .parse()
-                .map_err(|_| format!("invalid --max-error-samples value: {n}"))?;
-        } else if let Some(n) = arg.strip_prefix("--max-error-samples=") {
-            max_error_samples = n
-                .parse()
-                .map_err(|_| format!("invalid --max-error-samples value: {n}"))?;
-        } else if arg == "--format" {
-            let v = iter
-                .next()
-                .ok_or_else(|| "--format requires a value".to_string())?;
-            format = OutputFormat::parse(&v)?;
-        } else if let Some(v) = arg.strip_prefix("--format=") {
-            format = OutputFormat::parse(v)?;
-        } else if arg == "--include-event" {
-            include_event = true;
-        } else if arg == "--flush-alerts" {
-            flush_alerts = true;
-        } else if arg == "--help" || arg == "-h" {
-            print_help();
-            std::process::exit(0);
-        } else if arg.starts_with('-') && arg != "-" {
-            return Err(format!("unknown flag: {arg}"));
-        } else {
+        if end_of_options {
             positional.push(arg);
+            continue;
+        }
+        if arg == "--" {
+            end_of_options = true;
+            continue;
+        }
+
+        let (flag_name, inline_val) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg.as_str(), None),
+        };
+
+        match flag_name {
+            "--rules" => {
+                let p =
+                    next_flag_value(inline_val, &mut iter, "--rules requires a directory path")?;
+                rule_dir = Some(PathBuf::from(p));
+            }
+            "--threads" => {
+                let n = next_flag_value(inline_val, &mut iter, "--threads requires a value")?;
+                threads = n
+                    .parse()
+                    .map_err(|_| format!("invalid --threads value: {n}"))?;
+            }
+            "--on-error" => {
+                let mode = next_flag_value(inline_val, &mut iter, "--on-error requires a value")?;
+                on_error = parse_on_error_mode(&mode)?;
+            }
+            "--max-line-bytes" => {
+                let n =
+                    next_flag_value(inline_val, &mut iter, "--max-line-bytes requires a value")?;
+                max_line_bytes = parse_positive_usize("--max-line-bytes", &n)?;
+            }
+            "--max-error-samples" => {
+                let n = next_flag_value(
+                    inline_val,
+                    &mut iter,
+                    "--max-error-samples requires a value",
+                )?;
+                max_error_samples = n
+                    .parse()
+                    .map_err(|_| format!("invalid --max-error-samples value: {n}"))?;
+            }
+            "--format" => {
+                let v = next_flag_value(inline_val, &mut iter, "--format requires a value")?;
+                format = OutputFormat::parse(&v)?;
+            }
+            "--include-event" if inline_val.is_none() => include_event = true,
+            "--flush-alerts" if inline_val.is_none() => flush_alerts = true,
+            "--help" | "-h" if inline_val.is_none() => return Ok(ParseOutcome::Help),
+            _ if arg.starts_with('-') && arg != "-" => {
+                return Err(format!("unknown flag: {arg}"));
+            }
+            _ => positional.push(arg),
         }
     }
 
@@ -136,7 +155,7 @@ fn parse_args() -> Result<Args, String> {
         }
     };
 
-    Ok(Args {
+    Ok(ParseOutcome::Run(Args {
         threads,
         on_error,
         max_line_bytes,
@@ -146,7 +165,7 @@ fn parse_args() -> Result<Args, String> {
         flush_alerts,
         rule_dir,
         events_path,
-    })
+    }))
 }
 
 fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, String> {
@@ -189,17 +208,13 @@ fn print_help() {
     );
 }
 
-fn resolve_threads_display(threads: usize) -> usize {
-    if threads == 0 {
-        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-    } else {
-        threads.max(1)
-    }
-}
-
 fn main() {
     let args = match parse_args() {
-        Ok(args) => args,
+        Ok(ParseOutcome::Run(args)) => args,
+        Ok(ParseOutcome::Help) => {
+            print_help();
+            std::process::exit(0);
+        }
         Err(msg) => {
             eprintln!("{msg}");
             std::process::exit(2);
@@ -289,12 +304,26 @@ fn emit_summary(
     load_ms: u128,
     stats: &ingest::IngestStats,
 ) {
-    let scan = stats.t_read + stats.t_parse + stats.t_flat + stats.t_eval + stats.t_emit;
+    let threads = resolve_threads(args.threads);
+    let stage_sum = stats.t_read + stats.t_parse + stats.t_flat + stats.t_eval + stats.t_emit;
+    let wall = if stats.t_wall.is_zero() {
+        stage_sum
+    } else {
+        stats.t_wall
+    };
+    let (denom, other) = if threads == 1 {
+        (wall.max(stage_sum), wall.saturating_sub(stage_sum))
+    } else {
+        // In MT mode, parse/flat/eval/emit are summed across worker threads while t_read is
+        // coordinator wall time; normalize against stage_sum so ratios stay within [0%, 100%]
+        // while `scan:` and `events/sec` use true wall-clock elapsed time.
+        (stage_sum, Duration::ZERO)
+    };
     let pct = |d: Duration| -> f64 {
-        if scan.is_zero() {
+        if denom.is_zero() {
             0.0
         } else {
-            100.0 * d.as_secs_f64() / scan.as_secs_f64()
+            100.0 * d.as_secs_f64() / denom.as_secs_f64()
         }
     };
     let on_error = match args.on_error {
@@ -310,7 +339,6 @@ fn emit_summary(
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "- (stdin)".to_string());
-    let threads = resolve_threads_display(args.threads);
 
     eprintln!(
         "rules: {loaded} loaded, {skipped} skipped ({load_ms} ms) | events: {} | \
@@ -326,32 +354,54 @@ fn emit_summary(
         args.flush_alerts,
         args.max_line_bytes,
         args.max_error_samples,
-        scan.as_secs_f64(),
-        if scan.is_zero() {
+        wall.as_secs_f64(),
+        if wall.is_zero() {
             0.0
         } else {
-            stats.events_total as f64 / scan.as_secs_f64()
+            stats.events_total as f64 / wall.as_secs_f64()
         },
     );
-    eprintln!(
-        "tier_b_tax: read={:.3}s ({:.1}%) parse={:.3}s ({:.1}%) flat={:.3}s ({:.1}%) \
-         eval={:.3}s ({:.1}%) emit={:.3}s ({:.1}%) other={:.3}s ({:.1}%)",
-        stats.t_read.as_secs_f64(),
-        pct(stats.t_read),
-        stats.t_parse.as_secs_f64(),
-        pct(stats.t_parse),
-        stats.t_flat.as_secs_f64(),
-        pct(stats.t_flat),
-        stats.t_eval.as_secs_f64(),
-        pct(stats.t_eval),
-        stats.t_emit.as_secs_f64(),
-        pct(stats.t_emit),
-        0.0,
-        0.0,
-    );
+    if threads == 1 {
+        eprintln!(
+            "tier_b_tax: read={:.3}s ({:.1}%) parse={:.3}s ({:.1}%) flat={:.3}s ({:.1}%) \
+             eval={:.3}s ({:.1}%) emit={:.3}s ({:.1}%) other={:.3}s ({:.1}%)",
+            stats.t_read.as_secs_f64(),
+            pct(stats.t_read),
+            stats.t_parse.as_secs_f64(),
+            pct(stats.t_parse),
+            stats.t_flat.as_secs_f64(),
+            pct(stats.t_flat),
+            stats.t_eval.as_secs_f64(),
+            pct(stats.t_eval),
+            stats.t_emit.as_secs_f64(),
+            pct(stats.t_emit),
+            other.as_secs_f64(),
+            pct(other),
+        );
+    } else {
+        eprintln!(
+            "tier_b_tax: read={:.3}s ({:.1}%) parse={:.3}s ({:.1}%) flat={:.3}s ({:.1}%) \
+             eval={:.3}s ({:.1}%) emit={:.3}s ({:.1}%) other={:.3}s ({:.1}%) \
+             wall={:.3}s thread_sum={:.3}s",
+            stats.t_read.as_secs_f64(),
+            pct(stats.t_read),
+            stats.t_parse.as_secs_f64(),
+            pct(stats.t_parse),
+            stats.t_flat.as_secs_f64(),
+            pct(stats.t_flat),
+            stats.t_eval.as_secs_f64(),
+            pct(stats.t_eval),
+            stats.t_emit.as_secs_f64(),
+            pct(stats.t_emit),
+            other.as_secs_f64(),
+            pct(other),
+            wall.as_secs_f64(),
+            stage_sum.as_secs_f64(),
+        );
+    }
     eprintln!(
         "ingest_errors: io_read={} line_too_large={} json_parse={} flatten_not_object={} \
-         flatten_depth={} flatten_fields={} flatten_total={} total={}",
+         flatten_depth={} flatten_fields={} flatten_total={} total={} flatten_collision={}",
         stats.errors.err_io_read,
         stats.errors.err_line_too_large,
         stats.errors.err_json_parse,
@@ -359,6 +409,55 @@ fn emit_summary(
         stats.errors.err_flatten_depth,
         stats.errors.err_flatten_fields,
         stats.errors.flatten_total(),
-        stats.errors.total()
+        stats.errors.total(),
+        stats.errors.err_flatten_collision,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<ParseOutcome, String> {
+        parse_args_from(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn parse_args_supports_double_dash_end_of_options() {
+        let outcome = parse(&["--rules", "rules_dir", "--", "-leading-dash.jsonl"])
+            .expect("should parse positional starting with dash after --");
+        match outcome {
+            ParseOutcome::Run(args) => {
+                assert_eq!(args.rule_dir, PathBuf::from("rules_dir"));
+                assert_eq!(args.events_path, Some(PathBuf::from("-leading-dash.jsonl")));
+            }
+            ParseOutcome::Help => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn parse_args_supports_double_dash_followed_by_stdin_dash() {
+        let outcome = parse(&["--rules=rules_dir", "--threads=2", "--", "-"])
+            .expect("should parse stdin dash after --");
+        match outcome {
+            ParseOutcome::Run(args) => {
+                assert_eq!(args.rule_dir, PathBuf::from("rules_dir"));
+                assert_eq!(args.threads, 2);
+                assert_eq!(args.events_path, None);
+            }
+            ParseOutcome::Help => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn parse_args_rejects_flag_value_syntax_on_bool_flags() {
+        assert!(parse(&["--rules", "rules_dir", "--include-event=true"]).is_err());
+        assert!(parse(&["--rules", "rules_dir", "--flush-alerts=1"]).is_err());
+    }
+
+    #[test]
+    fn parse_args_handles_help_flag() {
+        assert!(matches!(parse(&["--help"]), Ok(ParseOutcome::Help)));
+        assert!(matches!(parse(&["-h"]), Ok(ParseOutcome::Help)));
+    }
 }

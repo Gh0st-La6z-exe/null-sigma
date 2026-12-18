@@ -105,6 +105,7 @@ pub struct IngestStats {
     pub events_ok: u64,
     pub events_failed: u64,
     pub matches: u64,
+    pub t_wall: Duration,
     pub t_read: Duration,
     pub t_parse: Duration,
     pub t_flat: Duration,
@@ -140,11 +141,15 @@ fn maybe_emit_error_sample(
     max_error_samples: usize,
     samples: &AtomicUsize,
 ) {
-    if max_error_samples == 0 {
+    if max_error_samples == 0 || samples.load(Ordering::Relaxed) >= max_error_samples {
         return;
     }
-    let prev = samples.fetch_add(1, Ordering::Relaxed);
-    if prev >= max_error_samples {
+    if samples
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            (cur < max_error_samples).then_some(cur + 1)
+        })
+        .is_err()
+    {
         return;
     }
     eprintln!("ingest_error_sample: line={line_number} kind={kind} msg=\"{msg}\"");
@@ -284,4 +289,77 @@ pub fn record_line_too_large(
         "line exceeds --max-line-bytes",
         samples,
     )
+}
+
+/// Record an invalid UTF-8 line as a `json_parse` error and emit error sample if enabled.
+pub fn record_invalid_utf8(
+    trust: &mut ChunkTrustMetrics,
+    params: &LineEvalParams,
+    line_number: u64,
+    samples: &AtomicUsize,
+) -> Result<(), String> {
+    trust.events_total += 1;
+    trust.errors.err_json_parse += 1;
+    fail_line(
+        trust,
+        params,
+        line_number,
+        "json_parse",
+        "bad event JSON (invalid UTF-8)",
+        samples,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::OutputFormat;
+
+    fn params(on_error: OnErrorMode, max_error_samples: usize) -> LineEvalParams {
+        LineEvalParams {
+            on_error,
+            max_line_bytes: 32,
+            max_error_samples,
+            flatten_options: FlattenOptions::default(),
+            emit: EmitOptions {
+                format: OutputFormat::Ndjson,
+                include_event: false,
+                flush_alerts: false,
+            },
+        }
+    }
+
+    #[test]
+    fn record_invalid_utf8_respects_sample_cap_and_mode() {
+        let samples = AtomicUsize::new(0);
+        let mut trust = ChunkTrustMetrics::default();
+        let p = params(OnErrorMode::Continue, 2);
+        for line in 1..=5 {
+            record_invalid_utf8(&mut trust, &p, line, &samples).unwrap();
+        }
+        assert_eq!(trust.events_total, 5);
+        assert_eq!(trust.events_failed, 5);
+        assert_eq!(trust.errors.err_json_parse, 5);
+        assert_eq!(samples.load(Ordering::Relaxed), 2);
+
+        let ff = params(OnErrorMode::FailFast, 0);
+        let err = record_invalid_utf8(&mut trust, &ff, 6, &samples)
+            .expect_err("fail-fast must return Err");
+        assert!(err.contains("bad event JSON"), "err={err}");
+        assert_eq!(samples.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn flatten_collision_is_counted_in_totals() {
+        let mut counters = ErrorCounters::default();
+        record_flatten_error(
+            &mut counters,
+            &FlattenError::PathCollision {
+                path: "a.b".to_string(),
+            },
+        );
+        assert_eq!(counters.err_flatten_collision, 1);
+        assert_eq!(counters.flatten_total(), 1);
+        assert_eq!(counters.total(), 1);
+    }
 }

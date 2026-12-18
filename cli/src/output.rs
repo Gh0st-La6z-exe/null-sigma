@@ -1,7 +1,7 @@
 //! Alert writers for stdout — lean NDJSON or text (§11.10 / Day 2).
 //!
 //! Callers own flush policy: default is buffered `BufWriter` with end-of-run
-//! flush; `--flush-alerts` flushes after each alert.
+//! flush; `--flush-alerts` flushes after each released chunk.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -38,15 +38,40 @@ pub fn write_alert(
     match format {
         OutputFormat::Ndjson => write_ndjson(out, include_event, m, event),
         OutputFormat::Text => {
-            writeln!(
-                out,
-                "{} {} {}",
-                m.rule_level.as_str(),
-                m.rule_id,
-                m.rule_title
-            )
+            out.write_all(m.rule_level.as_str().as_bytes())?;
+            out.write_all(b" ")?;
+            write_sanitized_text(out, m.rule_id)?;
+            out.write_all(b" ")?;
+            write_sanitized_text(out, m.rule_title)?;
+            out.write_all(b"\n")
         }
     }
+}
+
+/// Write text for `--format text` while escaping newlines and control characters
+/// to prevent log/terminal line injection.
+fn write_sanitized_text(out: &mut impl Write, s: &str) -> io::Result<()> {
+    if !s
+        .chars()
+        .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+    {
+        return out.write_all(s.as_bytes());
+    }
+    for c in s.chars() {
+        match c {
+            '\n' => out.write_all(b"\\n")?,
+            '\r' => out.write_all(b"\\r")?,
+            '\t' => out.write_all(b"\\t")?,
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => {
+                write!(out, "\\u{{{:04x}}}", c as u32)?;
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.write_all(c.encode_utf8(&mut buf).as_bytes())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_ndjson(
@@ -85,5 +110,54 @@ pub fn map_write_err(err: io::Error) -> String {
         "broken_pipe".to_string()
     } else {
         format!("stdout write error: {err}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use null_sigma::SeverityLevel;
+
+    #[test]
+    fn text_format_escapes_newlines_and_control_chars() {
+        let tags = Vec::new();
+        let m = RuleMatch {
+            rule_id: "id-1\r\nlow forged-id",
+            rule_title: "Bad\nTitle\t\x1b[31mred\u{2028}sep",
+            rule_level: SeverityLevel::High,
+            tags: &tags,
+            score: 0.7,
+        };
+        let mut buf = Vec::new();
+        write_alert(&mut buf, OutputFormat::Text, false, &m, &HashMap::new()).unwrap();
+        let out = String::from_utf8(buf).expect("valid utf8");
+        assert_eq!(
+            out.lines().count(),
+            1,
+            "must emit exactly one line: {out:?}"
+        );
+        assert!(out.contains(r"id-1\r\nlow forged-id"), "out={out:?}");
+        assert!(
+            out.contains(r"Bad\nTitle\t\u{001b}[31mred\u{2028}sep"),
+            "out={out:?}"
+        );
+    }
+
+    #[test]
+    fn text_format_preserves_clean_ascii() {
+        let tags = Vec::new();
+        let m = RuleMatch {
+            rule_id: "00000000-0000-0000-0000-000000000001",
+            rule_title: "Detect whoami",
+            rule_level: SeverityLevel::Medium,
+            tags: &tags,
+            score: 0.5,
+        };
+        let mut buf = Vec::new();
+        write_alert(&mut buf, OutputFormat::Text, false, &m, &HashMap::new()).unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "medium 00000000-0000-0000-0000-000000000001 Detect whoami\n"
+        );
     }
 }
