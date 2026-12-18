@@ -4,7 +4,8 @@
 #![cfg(feature = "json")]
 
 use null_sigma::json::{
-    flatten_str, flatten_str_with, flatten_value, FlattenError, FlattenOptions,
+    flatten_str, flatten_str_with, flatten_value, with_flattened_str, FlattenError, FlattenOptions,
+    JsonScratch, HARD_MAX_DEPTH, MAX_RETAINED_PATH_BYTES, MAX_RETAINED_SCRATCH_FIELDS,
 };
 use null_sigma::SigmaEngine;
 
@@ -197,8 +198,9 @@ fn nested_arrays_flatten_by_index() {
 /// A literal "a.b" key and nested a→b both map to path `a.b`.
 /// Under the default `StrictReject` policy, both document orderings and
 /// array-indexed collisions reject with a typed `PathCollision` error.
-/// Under explicit `FirstWriteWins`, `serde_json`'s sorted iteration preserves
-/// the first key deterministically.
+/// Under explicit `FirstWriteWins`, the streaming flattener keeps the first
+/// write encountered in document order deterministically (while `flatten_value`
+/// follows `serde_json::Map` sorted iteration order).
 #[test]
 fn dot_key_collision_strict_reject_and_permissive() {
     // 1. Default strict policy rejects literal dotted key vs nested object.
@@ -247,8 +249,8 @@ fn dot_key_collision_strict_reject_and_permissive() {
     let event2 =
         flatten_str_with(r#"{"a.b": "literal", "a": {"b": "nested"}}"#, permissive).unwrap();
     assert_eq!(
-        event2["a.b"], "nested",
-        "result must not depend on document order"
+        event2["a.b"], "literal",
+        "streaming FirstWriteWins keeps the first key encountered in document order"
     );
 }
 
@@ -562,4 +564,391 @@ detection:
     let benign =
         r#"{"category":"process_creation","product":"windows","Image":"C:\\Windows\\notepad.exe"}"#;
     assert_eq!(engine.evaluate_json_count(benign).unwrap(), 0);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Batch 3: Streaming flattener, duplicate-key rejection, scratch safety, *_with
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn same_object_duplicate_keys_rejected_under_strict_and_first_write_wins_under_permissive() {
+    // Duplicate scalar key in same object
+    assert_eq!(
+        flatten_str(r#"{"a": 1, "a": 2}"#).unwrap_err(),
+        FlattenError::PathCollision {
+            path: "a".to_string()
+        }
+    );
+
+    // Duplicate nested-object keys in same object
+    assert_eq!(
+        flatten_str(r#"{"a": {"x": 1}, "a": {"y": 2}}"#).unwrap_err(),
+        FlattenError::PathCollision {
+            path: "a".to_string()
+        }
+    );
+
+    // Duplicate empty-object keys (previously invisible to Value-based flattening)
+    assert_eq!(
+        flatten_str(r#"{"a": {}, "a": {}}"#).unwrap_err(),
+        FlattenError::PathCollision {
+            path: "a".to_string()
+        }
+    );
+    assert_eq!(
+        flatten_str(r#"{"a": {}, "a": {"b": 1}}"#).unwrap_err(),
+        FlattenError::PathCollision {
+            path: "a".to_string()
+        }
+    );
+    assert_eq!(
+        flatten_str(r#"{"p": {"a": {}, "a": {"b": 1}}}"#).unwrap_err(),
+        FlattenError::PathCollision {
+            path: "p.a".to_string()
+        }
+    );
+
+    // Under FirstWriteWins, duplicate scalar keeps the first write (matching insert_field)
+    let permissive = FlattenOptions::permissive();
+    let scalar_dup = flatten_str_with(r#"{"a": 1, "a": 2}"#, permissive).unwrap();
+    assert_eq!(scalar_dup.len(), 1);
+    assert_eq!(scalar_dup["a"], "1");
+
+    let nested_dup =
+        flatten_str_with(r#"{"a": {"x": 1}, "a": {"x": 9, "y": 2}}"#, permissive).unwrap();
+    assert_eq!(nested_dup["a.x"], "1");
+    assert_eq!(nested_dup["a.y"], "2");
+}
+
+#[test]
+fn streaming_parity_for_arrays_floats_and_trailing_tokens() {
+    // Single-element scalar array at exact max_depth=1 succeeds; multi-element
+    // or container single-element array requires depth 2.
+    let depth_one = FlattenOptions {
+        max_depth: 1,
+        ..FlattenOptions::default()
+    };
+    assert_eq!(
+        flatten_str_with(r#"{"a": [1]}"#, depth_one).unwrap()["a"],
+        "1"
+    );
+    assert_eq!(
+        flatten_str_with(r#"{"a": [1, 2]}"#, depth_one).unwrap_err(),
+        FlattenError::DepthExceeded { max_depth: 1 }
+    );
+    assert_eq!(
+        flatten_str_with(r#"{"a": [{}]}"#, depth_one).unwrap_err(),
+        FlattenError::DepthExceeded { max_depth: 1 }
+    );
+
+    // Object inside single-element array consumes depth 3 for its field value
+    let depth_two = FlattenOptions {
+        max_depth: 2,
+        ..FlattenOptions::default()
+    };
+    let depth_three = FlattenOptions {
+        max_depth: 3,
+        ..FlattenOptions::default()
+    };
+    assert_eq!(
+        flatten_str_with(r#"{"a": [{"b": 1}]}"#, depth_two).unwrap_err(),
+        FlattenError::DepthExceeded { max_depth: 2 }
+    );
+    assert_eq!(
+        flatten_str_with(r#"{"a": [{"b": 1}]}"#, depth_three).unwrap()["a.0.b"],
+        "1"
+    );
+
+    // Single empty-object array produces no fields (and no scalar join)
+    assert!(flatten_str(r#"{"a": [{}]}"#).unwrap().is_empty());
+
+    // Array of nulls preserves newline join of empty strings
+    let nulls = flatten_str(r#"{"n": [null, null]}"#).unwrap();
+    assert_eq!(nulls["n.0"], "");
+    assert_eq!(nulls["n.1"], "");
+    assert_eq!(nulls["n"], "\n");
+
+    // Float formatting matches serde_json::Number canonical display
+    let float_ev = flatten_str(r#"{"f": 3.0}"#).unwrap();
+    let val_ev = flatten_value(&serde_json::json!({"f": 3.0})).unwrap();
+    assert_eq!(float_ev["f"], val_ev["f"]);
+
+    // Trailing non-whitespace after root object is a parse error
+    assert!(matches!(
+        flatten_str(r#"{"a": 1} trailing"#).unwrap_err(),
+        FlattenError::Parse(_)
+    ));
+}
+
+#[test]
+fn depth_ceiling_and_fields_exceeded_stream_without_dom() {
+    fn nested_json(depth: usize) -> String {
+        let mut s = String::with_capacity(depth * 6 + 1);
+        for _ in 0..depth {
+            s.push_str(r#"{"a":"#);
+        }
+        s.push('1');
+        for _ in 0..depth {
+            s.push('}');
+        }
+        s
+    }
+
+    // Default max_depth (64) rejects 200-deep input with typed DepthExceeded,
+    // never serde_json's generic Parse("recursion limit exceeded").
+    let doc_200 = nested_json(200);
+    assert_eq!(
+        flatten_str(&doc_200).unwrap_err(),
+        FlattenError::DepthExceeded { max_depth: 64 }
+    );
+
+    // Exact acceptance at HARD_MAX_DEPTH and rejection at HARD_MAX_DEPTH + 1.
+    let at_ceiling = FlattenOptions {
+        max_depth: HARD_MAX_DEPTH,
+        ..FlattenOptions::default()
+    };
+    let doc_at = nested_json(HARD_MAX_DEPTH);
+    let flat_at = flatten_str_with(&doc_at, at_ceiling).unwrap();
+    assert_eq!(flat_at.len(), 1);
+    assert!(flat_at.values().next().is_some_and(|v| v == "1"));
+
+    let doc_over = nested_json(HARD_MAX_DEPTH + 1);
+    assert_eq!(
+        flatten_str_with(&doc_over, at_ceiling).unwrap_err(),
+        FlattenError::DepthExceeded {
+            max_depth: HARD_MAX_DEPTH
+        }
+    );
+
+    // Array containing a container at exact HARD_MAX_DEPTH must still report
+    // typed DepthExceeded (never serde_json's recursion-limit parse error).
+    let mut array_container_over = String::new();
+    for _ in 0..HARD_MAX_DEPTH {
+        array_container_over.push_str(r#"{"a":"#);
+    }
+    array_container_over.push_str("[{}]");
+    for _ in 0..HARD_MAX_DEPTH {
+        array_container_over.push('}');
+    }
+    assert_eq!(
+        flatten_str_with(&array_container_over, at_ceiling).unwrap_err(),
+        FlattenError::DepthExceeded {
+            max_depth: HARD_MAX_DEPTH
+        }
+    );
+
+    // Configuring max_depth > HARD_MAX_DEPTH clamps cleanly to HARD_MAX_DEPTH.
+    let above_ceiling = FlattenOptions {
+        max_depth: 200,
+        ..FlattenOptions::default()
+    };
+    assert_eq!(
+        flatten_str_with(&doc_200, above_ceiling).unwrap_err(),
+        FlattenError::DepthExceeded {
+            max_depth: HARD_MAX_DEPTH
+        }
+    );
+
+    // FieldsExceeded triggers mid-stream at exact cap
+    let cap_opts = FlattenOptions {
+        max_fields: 5,
+        ..FlattenOptions::default()
+    };
+    let wide = r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6}"#;
+    assert_eq!(
+        flatten_str_with(wide, cap_opts).unwrap_err(),
+        FlattenError::FieldsExceeded { max_fields: 5 }
+    );
+}
+
+#[test]
+fn scratch_resets_cleanly_after_error_and_panic() {
+    // Partially populate thread-local scratch, then fail with FieldsExceeded
+    let opts = FlattenOptions {
+        max_fields: 2,
+        ..FlattenOptions::default()
+    };
+    let err =
+        with_flattened_str(r#"{"leaked_a": 1, "leaked_b": 2, "c": 3}"#, opts, |_| ()).unwrap_err();
+    assert_eq!(err, FlattenError::FieldsExceeded { max_fields: 2 });
+
+    // Also fail with a parse error mid-object
+    let parse_err = with_flattened_str(
+        r#"{"leaked_partial": "secret", "bad": "#,
+        FlattenOptions::default(),
+        |_| (),
+    )
+    .unwrap_err();
+    assert!(matches!(parse_err, FlattenError::Parse(_)));
+
+    // Subsequent empty event on same thread must see zero leftover fields
+    with_flattened_str("{}", FlattenOptions::default(), |event| {
+        assert!(
+            event.is_empty(),
+            "leftover keys leaked in thread-local scratch: {event:?}"
+        );
+    })
+    .unwrap();
+
+    // Panic inside user callback must still reset scratch via Drop guard
+    let panicked = std::panic::catch_unwind(|| {
+        let _ = with_flattened_str(
+            r#"{"before_panic": "val"}"#,
+            FlattenOptions::default(),
+            |_| {
+                panic!("simulated callback panic");
+            },
+        );
+    });
+    assert!(panicked.is_err());
+
+    with_flattened_str("{}", FlattenOptions::default(), |event| {
+        assert!(
+            event.is_empty(),
+            "leftover keys leaked after callback panic: {event:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn scratch_high_water_capacity_shrinks_after_oversized_event() {
+    let mut scratch = JsonScratch::new();
+    for i in 0..=MAX_RETAINED_SCRATCH_FIELDS {
+        scratch.map.insert(format!("k{i}"), "v".to_string());
+    }
+    scratch
+        .path_buf
+        .push_str(&"x".repeat(MAX_RETAINED_PATH_BYTES + 64));
+    assert!(scratch.map.capacity() > MAX_RETAINED_SCRATCH_FIELDS);
+    assert!(scratch.path_buf.capacity() > MAX_RETAINED_PATH_BYTES);
+
+    scratch.reset();
+    assert_eq!(scratch.map.len(), 0);
+    assert!(scratch.map.capacity() <= MAX_RETAINED_SCRATCH_FIELDS);
+    assert_eq!(scratch.path_buf.len(), 0);
+    assert!(scratch.path_buf.capacity() <= MAX_RETAINED_PATH_BYTES);
+
+    // Also exercise an oversized event through with_flattened_str end-to-end
+    let mut oversized = String::from("{");
+    for i in 0..1200 {
+        if i > 0 {
+            oversized.push(',');
+        }
+        oversized.push_str(&format!("\"f{i}\":{i}"));
+    }
+    oversized.push('}');
+
+    let count = with_flattened_str(&oversized, FlattenOptions::default(), |ev| ev.len()).unwrap();
+    assert_eq!(count, 1200);
+
+    with_flattened_str(r#"{"small": "ok"}"#, FlattenOptions::default(), |ev| {
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev["small"], "ok");
+    })
+    .unwrap();
+}
+
+#[test]
+fn reentrant_with_flattened_str_uses_local_fallback_without_panic() {
+    let mut engine = SigmaEngine::new();
+    engine
+        .load_rule(
+            r#"
+title: Reentrant Test
+logsource: {}
+detection:
+    sel:
+        inner: target
+    condition: sel
+"#,
+        )
+        .unwrap();
+
+    let outer_result = with_flattened_str(
+        r#"{"outer": "alpha", "shared": "from_outer"}"#,
+        FlattenOptions::default(),
+        |outer_map| {
+            assert_eq!(outer_map["outer"], "alpha");
+
+            let inner_hits = engine.evaluate_json(r#"{"inner": "target"}"#).unwrap();
+            assert_eq!(inner_hits.len(), 1);
+
+            let inner_val = with_flattened_str(
+                r#"{"inner_only": "beta"}"#,
+                FlattenOptions::default(),
+                |inner_map| {
+                    assert_eq!(inner_map.len(), 1);
+                    assert_eq!(inner_map["inner_only"], "beta");
+                    inner_map["inner_only"].clone()
+                },
+            )
+            .unwrap();
+
+            // Outer map remains intact after re-entrant inner calls
+            assert_eq!(outer_map["outer"], "alpha");
+            assert_eq!(outer_map["shared"], "from_outer");
+            assert_eq!(outer_map.len(), 2);
+            inner_val
+        },
+    )
+    .unwrap();
+
+    assert_eq!(outer_result, "beta");
+}
+
+#[test]
+fn evaluate_json_with_options_variants_handle_permissive_collisions() {
+    let yaml = r#"
+title: Permissive Evaluation Test
+id: perm-eval-001
+logsource:
+    product: windows
+detection:
+    sel:
+        a.b: nested
+    condition: sel
+"#;
+    let mut engine = SigmaEngine::new();
+    engine.load_rule(yaml).unwrap();
+
+    let colliding = r#"{"product": "windows", "a": {"b": "nested"}, "a.b": "literal"}"#;
+    let permissive = FlattenOptions::permissive();
+
+    // Default strict variants reject the collision
+    assert_eq!(
+        engine.evaluate_json(colliding).unwrap_err(),
+        FlattenError::PathCollision {
+            path: "a.b".to_string()
+        }
+    );
+    assert_eq!(
+        engine.evaluate_json_count(colliding).unwrap_err(),
+        FlattenError::PathCollision {
+            path: "a.b".to_string()
+        }
+    );
+    let mut buf = Vec::new();
+    assert_eq!(
+        engine.evaluate_json_into(colliding, &mut buf).unwrap_err(),
+        FlattenError::PathCollision {
+            path: "a.b".to_string()
+        }
+    );
+
+    // Explicit *_with variants succeed under permissive FirstWriteWins
+    let matches = engine.evaluate_json_with(colliding, permissive).unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].rule_id, "perm-eval-001");
+
+    let count = engine
+        .evaluate_json_count_with(colliding, permissive)
+        .unwrap();
+    assert_eq!(count, 1);
+
+    engine
+        .evaluate_json_into_with(colliding, permissive, &mut buf)
+        .unwrap();
+    assert_eq!(buf.len(), 1);
+    assert_eq!(buf[0].rule_id, "perm-eval-001");
 }
