@@ -25,6 +25,15 @@ use crate::types::{
 
 /// Default maximum byte length of a single YAML rule document (1 MiB).
 pub const MAX_RULE_YAML_BYTES: usize = 1_048_576;
+/// Default maximum total YAML nodes (scalars, sequences, mappings) visited
+/// during deserialization of a single rule.
+pub const MAX_YAML_NODES: usize = 4_096;
+/// Default maximum cumulative UTF-8 string bytes visited during
+/// deserialization of a single rule (1 MiB).
+pub const MAX_YAML_STRING_BYTES: usize = 1_048_576;
+/// Default maximum YAML container nesting depth (sequences and mappings)
+/// allowed during deserialization of a single rule.
+pub const MAX_YAML_DEPTH: usize = 32;
 /// Default maximum OR condition groups within a single identifier.
 pub const MAX_GROUPS_PER_IDENTIFIER: usize = 1_024;
 /// Default maximum AND field conditions within a single group.
@@ -37,6 +46,12 @@ pub const MAX_VALUES_PER_CONDITION: usize = 4_096;
 pub struct ParseLimits {
     /// Maximum raw YAML byte length for a single rule document.
     pub max_rule_bytes: usize,
+    /// Maximum total YAML nodes (scalars, sequences, mappings) visited during deserialization.
+    pub max_yaml_nodes: usize,
+    /// Maximum cumulative UTF-8 string bytes visited during deserialization.
+    pub max_yaml_string_bytes: usize,
+    /// Maximum YAML container nesting depth allowed during deserialization.
+    pub max_yaml_depth: usize,
     /// Maximum search identifiers allowed in the detection block.
     pub max_identifiers: usize,
     /// Maximum OR groups within a single search identifier.
@@ -51,6 +66,9 @@ impl Default for ParseLimits {
     fn default() -> Self {
         Self {
             max_rule_bytes: MAX_RULE_YAML_BYTES,
+            max_yaml_nodes: MAX_YAML_NODES,
+            max_yaml_string_bytes: MAX_YAML_STRING_BYTES,
+            max_yaml_depth: MAX_YAML_DEPTH,
             max_identifiers: crate::condition::MAX_RULE_IDENTIFIERS,
             max_groups_per_identifier: MAX_GROUPS_PER_IDENTIFIER,
             max_conditions_per_group: MAX_CONDITIONS_PER_GROUP,
@@ -85,6 +103,27 @@ pub enum ParseError {
         bytes: usize,
         /// Configured limit.
         max_bytes: usize,
+    },
+    /// Total deserialized YAML node count exceeded [`ParseLimits::max_yaml_nodes`].
+    YamlNodeLimitExceeded {
+        /// Visited YAML node count when deserialization was aborted.
+        nodes: usize,
+        /// Configured limit.
+        max_nodes: usize,
+    },
+    /// Cumulative deserialized YAML string bytes exceeded [`ParseLimits::max_yaml_string_bytes`].
+    YamlStringBytesLimitExceeded {
+        /// Cumulative string byte count when deserialization was aborted.
+        bytes: usize,
+        /// Configured limit.
+        max_bytes: usize,
+    },
+    /// YAML container nesting depth exceeded [`ParseLimits::max_yaml_depth`].
+    YamlDepthLimitExceeded {
+        /// Nesting depth when deserialization was aborted.
+        depth: usize,
+        /// Configured limit.
+        max_depth: usize,
     },
     /// Detection block identifier count exceeded [`ParseLimits::max_identifiers`].
     IdentifierLimitExceeded {
@@ -137,6 +176,24 @@ impl std::fmt::Display for ParseError {
                 write!(
                     f,
                     "Rule YAML size {bytes} bytes exceeds maximum of {max_bytes} bytes"
+                )
+            }
+            ParseError::YamlNodeLimitExceeded { nodes, max_nodes } => {
+                write!(
+                    f,
+                    "Rule YAML node count {nodes} exceeds maximum of {max_nodes}"
+                )
+            }
+            ParseError::YamlStringBytesLimitExceeded { bytes, max_bytes } => {
+                write!(
+                    f,
+                    "Rule YAML deserialized string size {bytes} bytes exceeds maximum of {max_bytes} bytes"
+                )
+            }
+            ParseError::YamlDepthLimitExceeded { depth, max_depth } => {
+                write!(
+                    f,
+                    "Rule YAML nesting depth {depth} exceeds maximum of {max_depth}"
                 )
             }
             ParseError::IdentifierLimitExceeded {
@@ -216,9 +273,8 @@ pub fn parse_rule_with_limits(
         });
     }
 
-    // Step 1: YAML → SigmaRule struct
-    let mut rule: SigmaRule =
-        serde_norway::from_str(yaml).map_err(|e| ParseError::YamlError(e.to_string()))?;
+    // Step 1: YAML → SigmaRule struct with streaming node, string-byte, and depth budgets
+    let mut rule: SigmaRule = crate::bounded_yaml::deserialize_rule(yaml, limits)?;
 
     // Step 2: Validate required fields
     if rule.title.trim().is_empty() {

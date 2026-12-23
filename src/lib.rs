@@ -52,6 +52,7 @@
 pub mod bitset;
 #[doc(hidden)]
 pub mod bloom;
+mod bounded_yaml;
 /// Condition expression compiler: Sigma condition strings → AST & `DecisionTape` bytecode.
 pub mod condition;
 #[doc(hidden)]
@@ -96,7 +97,7 @@ pub use matcher::{match_field_condition, match_identifier};
 pub use parser::{
     parse_rule, parse_rule_with_limits, parse_rules, parse_rules_with_limits, ParseError,
     ParseLimits, MAX_CONDITIONS_PER_GROUP, MAX_GROUPS_PER_IDENTIFIER, MAX_RULE_YAML_BYTES,
-    MAX_VALUES_PER_CONDITION,
+    MAX_VALUES_PER_CONDITION, MAX_YAML_DEPTH, MAX_YAML_NODES, MAX_YAML_STRING_BYTES,
 };
 pub use types::{
     ConditionExpr, Detection, EvalResult, FieldCondition, FieldConditionGroup, LogSource,
