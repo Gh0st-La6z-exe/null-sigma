@@ -278,3 +278,166 @@ detection:
         ));
     }
 }
+
+#[test]
+fn rejects_yaml_alias_amplification_in_custom_fields_before_materialization() {
+    let anchor_items: Vec<String> = (0..50).map(|i| format!("\"item_{i:04}\"")).collect();
+    let alias_refs: Vec<&str> = vec!["*a"; 100];
+    let yaml_custom = format!(
+        "title: alias-amplification-check\nlogsource:\n  category: process_creation\ndetection:\n  selection:\n    CommandLine: test\n  condition: selection\nx_anchor: &a [{}]\nx_expand: [{}]\n",
+        anchor_items.join(", "),
+        alias_refs.join(", ")
+    );
+    let limits = ParseLimits {
+        max_rule_bytes: 4096,
+        max_values_per_condition: 10,
+        ..ParseLimits::default()
+    };
+    let err = parse_rule_with_limits(&yaml_custom, limits).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ParseError::YamlNodeLimitExceeded {
+                nodes,
+                max_nodes,
+            } if nodes == max_nodes + 1 && max_nodes == null_sigma::MAX_YAML_NODES
+        ),
+        "expected YamlNodeLimitExceeded at max_nodes + 1, got: {err:?}"
+    );
+}
+
+#[test]
+fn rejects_yaml_alias_amplification_in_detection_and_ignored_logsource_fields() {
+    let anchor_items: Vec<String> = (0..50).map(|i| format!("\"item_{i:04}\"")).collect();
+    let alias_refs: Vec<&str> = vec!["*a"; 100];
+
+    let yaml_detection = format!(
+        "title: detection-alias-bomb\nlogsource:\n  category: process_creation\ndetection:\n  anchor: &a [{}]\n  selection:\n    CommandLine: [{}]\n  condition: selection\n",
+        anchor_items.join(", "),
+        alias_refs.join(", ")
+    );
+    let err = parse_rule_with_limits(&yaml_detection, ParseLimits::default()).unwrap_err();
+    assert!(
+        matches!(err, ParseError::YamlNodeLimitExceeded { .. }),
+        "expected YamlNodeLimitExceeded in detection, got: {err:?}"
+    );
+
+    let yaml_logsource_ignored = format!(
+        "title: logsource-ignored-alias-bomb\nlogsource:\n  category: process_creation\n  x_anchor: &a [{}]\n  x_expand: [{}]\ndetection:\n  selection:\n    CommandLine: test\n  condition: selection\n",
+        anchor_items.join(", "),
+        alias_refs.join(", ")
+    );
+    let err_ls =
+        parse_rule_with_limits(&yaml_logsource_ignored, ParseLimits::default()).unwrap_err();
+    assert!(
+        matches!(err_ls, ParseError::YamlNodeLimitExceeded { .. }),
+        "expected YamlNodeLimitExceeded in ignored logsource field, got: {err_ls:?}"
+    );
+}
+
+#[test]
+fn rejects_yaml_string_byte_amplification_via_aliases() {
+    let big_str = "A".repeat(512);
+    let alias_refs: Vec<&str> = vec!["*s"; 20];
+    let yaml = format!(
+        "title: string-alias-bomb\nlogsource: {{}}\ndetection:\n  selection:\n    CommandLine: test\n  condition: selection\nx_str: &s \"{big_str}\"\nx_expand: [{}]\n",
+        alias_refs.join(", ")
+    );
+    let limits = ParseLimits {
+        max_yaml_string_bytes: 4_096,
+        ..ParseLimits::default()
+    };
+    let err = parse_rule_with_limits(&yaml, limits).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ParseError::YamlStringBytesLimitExceeded {
+                bytes,
+                max_bytes: 4_096
+            } if bytes > 4_096
+        ),
+        "expected YamlStringBytesLimitExceeded, got: {err:?}"
+    );
+}
+
+#[test]
+fn rejects_deeply_nested_yaml_structures_in_custom_fields_and_detection() {
+    let depth = 40usize;
+    let open_seq = "[".repeat(depth);
+    let close_seq = "]".repeat(depth);
+    let yaml_custom_deep = format!(
+        "title: deep-custom\nlogsource: {{}}\ndetection:\n  sel:\n    CommandLine: test\n  condition: sel\nx_deep: {open_seq}1{close_seq}\n"
+    );
+    let err = parse_rule_with_limits(&yaml_custom_deep, ParseLimits::default()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ParseError::YamlDepthLimitExceeded {
+                depth: d,
+                max_depth
+            } if d == max_depth + 1 && max_depth == null_sigma::MAX_YAML_DEPTH
+        ),
+        "expected YamlDepthLimitExceeded in custom_fields, got: {err:?}"
+    );
+
+    let tight_limits = ParseLimits {
+        max_yaml_depth: 8,
+        ..ParseLimits::default()
+    };
+    let open_small = "{a: ".repeat(10);
+    let close_small = "}".repeat(10);
+    let yaml_detection_deep = format!(
+        "title: deep-detection\nlogsource: {{}}\ndetection:\n  sel:\n    CommandLine: {open_small}1{close_small}\n  condition: sel\n"
+    );
+    let err_det = parse_rule_with_limits(&yaml_detection_deep, tight_limits).unwrap_err();
+    assert!(
+        matches!(
+            err_det,
+            ParseError::YamlDepthLimitExceeded {
+                depth: 9,
+                max_depth: 8
+            }
+        ),
+        "expected YamlDepthLimitExceeded in detection, got: {err_det:?}"
+    );
+}
+
+#[test]
+fn allows_benign_small_yaml_anchors_within_budget_and_propagates_engine_limits() {
+    let benign_yaml = r#"
+title: Benign Anchor Rule
+logsource:
+  category: process_creation
+detection:
+  common_paths: &paths
+    - '\powershell.exe'
+    - '\pwsh.exe'
+  sel_image:
+    Image|endswith: *paths
+  sel_parent:
+    ParentImage|endswith: *paths
+  condition: sel_image or sel_parent
+"#;
+    let (rule, idents) = parse_rule_with_limits(benign_yaml, ParseLimits::default())
+        .expect("benign small anchor rule should parse cleanly");
+    assert_eq!(rule.title, "Benign Anchor Rule");
+    assert_eq!(idents.len(), 3);
+
+    // Engine inherits ParseLimits for load_rule / load_rules atomically
+    let mut engine = SigmaEngine::new();
+    engine.load_rule(VALID_BASE_RULE).unwrap();
+
+    let anchor_items: Vec<String> = (0..50).map(|i| format!("\"item_{i:04}\"")).collect();
+    let alias_refs: Vec<&str> = vec!["*a"; 100];
+    let hostile = format!(
+        "title: hostile\nlogsource: {{}}\ndetection:\n  sel:\n    CommandLine: test\n  condition: sel\nx_a: &a [{}]\nx_b: [{}]\n",
+        anchor_items.join(", "),
+        alias_refs.join(", ")
+    );
+    let err = engine.load_rule(&hostile).unwrap_err();
+    assert!(matches!(
+        err,
+        EngineError::Parse(ParseError::YamlNodeLimitExceeded { .. })
+    ));
+    assert_eq!(engine.rule_count(), 1);
+}

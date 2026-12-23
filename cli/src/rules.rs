@@ -257,4 +257,36 @@ mod tests {
         assert!(err.contains("depth exceeds"), "err={err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn rejects_alias_amplified_rule_while_loading_valid_siblings() {
+        let dir = make_temp_dir("alias_bomb");
+        std::fs::write(
+            dir.join("good.yml"),
+            valid_rule("00000000-0000-0000-0000-000000000041", "Good Sibling"),
+        )
+        .unwrap();
+
+        let anchor_items: Vec<String> = (0..50).map(|i| format!("\"item_{i:04}\"")).collect();
+        let alias_refs: Vec<&str> = vec!["*a"; 100];
+        let bomb = format!(
+            "title: alias-bomb\nlogsource:\n  category: process_creation\ndetection:\n  sel:\n    CommandLine: test\n  condition: sel\nx_a: &a [{}]\nx_b: [{}]\n",
+            anchor_items.join(", "),
+            alias_refs.join(", ")
+        );
+        let bomb_path = dir.join("bomb.yml");
+        std::fs::write(&bomb_path, bomb).unwrap();
+
+        let report = load_rules_from_dir_detailed(&dir).expect("valid sibling should load");
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.warnings.len(), 1);
+        assert_eq!(report.warnings[0].path, bomb_path);
+        assert!(
+            report.warnings[0].error.contains("node count"),
+            "expected YAML node limit warning, got: {}",
+            report.warnings[0].error
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
